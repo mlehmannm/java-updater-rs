@@ -67,8 +67,12 @@ jobs:
         run: exit 1
       - name: Build (with default features)
         run: cargo build --locked --verbose
+      - name: Build (without notifications)
+        run: cargo build --no-default-features --features azul,eclipse --locked --verbose
       - name: Test
         run: cargo test --locked --verbose
+      - name: Test (all features)
+        run: cargo test --all-features --all-targets --locked --verbose
 
 permissions:
   contents: read

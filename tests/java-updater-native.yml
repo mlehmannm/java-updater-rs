@@ -1,0 +1,29 @@
+---
+# Native notifications are available in default Windows builds.
+# On other platforms, build with --features native-notify.
+aliases:
+  notify-on-failure: &notify-on-failure
+    kind: native
+    summary: "Java update failed"
+    body: "${JU_ERROR}\n${JU_DIRECTORY} [${JU_VENDOR_NAME} (${JU_VENDOR_ID})]"
+  notify-on-success: &notify-on-success
+    kind: native
+    summary: "Java check completed"
+    body: "${JU_NEW_VERSION}\n${JU_DIRECTORY} [${JU_VENDOR_NAME} (${JU_VENDOR_ID})]"
+  notify-on-update: &notify-on-update
+    kind: native
+    summary: "Java updated"
+    body: "${JU_OLD_VERSION:-n/a} -> ${JU_NEW_VERSION}\n${JU_DIRECTORY} [${JU_VENDOR_NAME} (${JU_VENDOR_ID})]"
+
+installations:
+  - vendor: eclipse
+    directory: tmp/${JU_CONFIG_VENDOR}/${JU_CONFIG_ARCH}/${JU_CONFIG_VERSION}
+    type: jdk
+    version: 21
+    on-failure:
+      - *notify-on-failure
+    # Updates trigger both on-update and on-success notifications.
+    on-success:
+      - *notify-on-success
+    on-update:
+      - *notify-on-update

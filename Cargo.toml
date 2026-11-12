@@ -22,6 +22,7 @@ default = ["azul", "eclipse", "notify"]
 azul = []
 eclipse = []
 notify = []
+native-notify = ["notify", "dep:notify-rust"]
 
 [dependencies]
 anyhow = "1"
@@ -54,10 +55,13 @@ tracing = { version = "0.1", features = ["log", "release_max_level_trace"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(not(windows))'.dependencies]
+notify-rust = { version = "4.19", optional = true }
 flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
+notify-rust = "4.19"
+windows-registry = "0.100"
 zip = "9"
 
 [build-dependencies]

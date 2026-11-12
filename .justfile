@@ -54,7 +54,7 @@ test-release *ARGS='':
 
 # run
 run *ARGS='':
-    cargo {{ CHANNEL }} run -- {{ ARGS }}
+    cargo {{ CHANNEL }} run {{ ARGS }}
 
 # run (wih all features)
 run-full *ARGS='':

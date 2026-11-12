@@ -41,6 +41,66 @@ This will run the Java Updater each time the user logs on.
 
 ## Notification
 
+Notification hooks select a backend per entry with `kind: command` or
+`kind: native`. Both can be used in the same hook list. Existing entries without
+`kind` are treated as commands and produce a deprecation warning identifying the
+installation and hook index. Explicit `kind` will become mandatory in a future
+release.
+
+External commands are available with the default `notify` feature. On Windows,
+this feature also includes native desktop notifications using `notify-rust`, so
+`cargo build --release` supports both backends out of the box. On other platforms,
+native notifications require the opt-in `native-notify` feature:
+
+```shell
+cargo build --release --features native-notify
+```
+
+```yaml
+on-update:
+  - kind: native
+    summary: "Java updated"
+    body: "${JU_VENDOR_NAME}: ${JU_OLD_VERSION:-n/a} -> ${JU_NEW_VERSION}"
+on-success:
+  - kind: command
+    path: post-update-hook
+    args: ["${JU_DIRECTORY}"]
+```
+
+Native entries require `summary` and `body`; both support the variables below.
+Command entries require `path` and accept optional `args` and `directory`.
+Fields from the other backend are rejected. Selecting `native` without compiled
+support is a configuration error. On Windows, build with
+`--no-default-features --features azul,eclipse` to omit notification support.
+Windows notification libraries remain target dependencies, but notification code
+is excluded. Native notifications are sent only for configured `kind: native`
+hooks.
+
+See `tests/java-updater-linux.yml` and `tests/java-updater-windows.yml` for external
+commands, and `tests/java-updater-native.yml` for a runnable native notification example. YAML
+anchors can share notification definitions between installations.
+
+Delivery errors are logged and do not change the installation outcome. Native
+notifications require access to the user's desktop notification service (a session
+bus and notification daemon on Linux). Headless or scheduled execution may not
+have that access, and desktop settings can suppress notifications. On Windows, the first native notification in each run automatically registers
+`mlehmannm.JavaUpdater` under
+`HKEY_CURRENT_USER\Software\Classes\AppUserModelId` with the display name
+**Java Updater**. Its embedded icon is saved to
+`%LOCALAPPDATA%\JavaUpdater\notification-icon.ico`. This needs no installer,
+PowerShell, Start Menu shortcut, or administrator rights; only the executable
+needs to be distributed. Runs without native notifications do not register it.
+The registration and icon persist after exit so Windows can display notification
+history, and are refreshed as needed on later runs. Moving the executable does
+not invalidate the icon path. To remove this data permanently, delete the
+`mlehmannm.JavaUpdater` registry subkey and the icon file manually.
+Registration failures are logged as notification errors; installation processing
+continues. Notification clicks do not launch Java Updater.
+
+An update invokes both `on-update` and `on-success`; configure one of them for a
+single desktop notification. Successful dry runs do not invoke these hooks;
+failure hooks retain their existing behavior, including failures during dry runs.
+
 ### Common variables
 
 Java Updater variables can be referenced as `${NAME}` in notify command configuration. Operating system environment variables can be referenced as `${env.NAME}`.

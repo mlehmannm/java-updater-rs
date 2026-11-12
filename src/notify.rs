@@ -1,9 +1,13 @@
 //! Notification.
 //!
-//! This module contains the notification command infrastructure.
+//! Shared dispatch for external hooks and native desktop notifications.
 
-use crate::NotifyCommandConfig;
+#[cfg(all(feature = "notify", target_os = "windows"))]
+mod windows;
+
+use crate::config::NotificationConfig;
 use crate::vars::VarExpander;
+use anyhow::Context;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use tracing::error;
@@ -46,32 +50,27 @@ pub(crate) enum NotifyKind {
     Failure,
     /// Success
     Success,
+    /// Update
+    Update,
 }
 
-// The struct that holds the notify command.
+// A configured notification and its event context.
 #[derive(Clone, Debug)]
-pub(crate) struct NotifyCommand {
-    // The arguments for the executable.
-    args: Vec<String>,
-    // The working directory for the executable.
-    directory: Option<String>,
+pub(crate) struct Notification {
+    config: NotificationConfig,
     // The environment for the executable.
     env: HashMap<String, String>,
     // The kind of notification.
     kind: Option<NotifyKind>,
-    // The path to the executable.
-    path: String,
 }
 
-impl NotifyCommand {
-    /// Creates a new `NotifyCommand` out of the given `NotifyCommandConfig`.
-    pub(crate) fn from_config(config: &NotifyCommandConfig) -> Self {
+impl Notification {
+    /// Creates a notification from a hook entry.
+    pub(crate) fn from_config(config: &NotificationConfig) -> Self {
         Self {
-            args: config.args.clone(),
-            directory: config.directory.clone(),
+            config: config.clone(),
             env: HashMap::new(),
             kind: None,
-            path: config.path.clone(),
         }
     }
 
@@ -89,28 +88,45 @@ impl NotifyCommand {
         self
     }
 
-    /// Executes (and consumes) the notify command.
+    /// Delivers (and consumes) the notification.
     pub(crate) fn execute(self, var_expander: &VarExpander) {
         if let Err(err) = self.execute_inner(var_expander) {
             match self.kind {
-                Some(NotifyKind::Failure) => error!(?err, "failed to execute notify (on failure) command"),
-                Some(NotifyKind::Success) => error!(?err, "failed to execute notify (on success) command"),
-                None => error!(?err, "failed to execute notify command"),
+                Some(NotifyKind::Failure) => error!(?err, "failed to deliver notification (on failure)"),
+                Some(NotifyKind::Success) => error!(?err, "failed to deliver notification (on success)"),
+                Some(NotifyKind::Update) => error!(?err, "failed to deliver notification (on update)"),
+                None => error!(?err, "failed to deliver notification"),
             }
         }
     }
 
-    // Executes the notify command internally.
-    #[tracing::instrument(err, level = "trace")]
+    // Dispatches to the configured notification backend.
+    #[tracing::instrument(level = "trace")]
     fn execute_inner(&self, var_expander: &VarExpander) -> anyhow::Result<()> {
+        match &self.config {
+            NotificationConfig::Command { config, .. } => self.execute_command(config, var_expander),
+            #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+            NotificationConfig::Native(config) => {
+                let (summary, body) = expand_native_text(config, var_expander)?;
+                let mut notification = notify_rust::Notification::new();
+                notification.summary(&summary).body(&body);
+                #[cfg(target_os = "windows")]
+                windows::prepare_notification(&mut notification)?;
+                notification.show()?;
+                Ok(())
+            }
+        }
+    }
+
+    fn execute_command(&self, config: &crate::config::NotifyCommandConfig, var_expander: &VarExpander) -> anyhow::Result<()> {
         // prepare command
-        let path = var_expander.expand(&self.path)?;
+        let path = var_expander.expand(&config.path)?;
         let mut cmd = Command::new(path.as_ref());
-        for arg in &self.args {
+        for arg in &config.args {
             let arg = var_expander.expand(arg)?;
             cmd.arg(arg.as_ref());
         }
-        if let Some(ref dir) = self.directory {
+        if let Some(ref dir) = config.directory {
             let dir = var_expander.expand(dir)?;
             cmd.current_dir(dir.as_ref());
         }
@@ -122,8 +138,40 @@ impl NotifyCommand {
         cmd.stdout(Stdio::null()); // disconnect from self
 
         // execute command (use spawn to not block this thread)
-        cmd.spawn()?;
+        cmd.spawn().with_context(|| format!("failed to spawn notification command '{path}'"))?;
 
         Ok(())
+    }
+}
+
+/// Expand text separately from OS delivery so it can be checked without a desktop session.
+#[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+fn expand_native_text(config: &crate::config::NativeNotificationConfig, expander: &VarExpander) -> anyhow::Result<(String, String)> {
+    Ok((expander.expand(&config.summary)?.into_owned(), expander.expand(&config.body)?.into_owned()))
+}
+
+#[cfg(all(test, feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+mod tests {
+    use super::*;
+    use crate::config::NativeNotificationConfig;
+    use crate::vars::{SimpleVarResolver, VarExpander};
+    use std::rc::Rc;
+
+    #[test]
+    fn native_text_expands_event_variables_and_defaults() {
+        let mut resolver = SimpleVarResolver::new();
+        resolver.insert("JU_VENDOR_NAME", "Azul");
+        resolver.insert("JU_NEW_VERSION", "21.0.2");
+        let expander = VarExpander::new(vec![Rc::new(resolver) as Rc<dyn crate::vars::VarResolver>]);
+        let config = NativeNotificationConfig {
+            summary: "${JU_VENDOR_NAME} updated".into(),
+            body: "${JU_OLD_VERSION:-n/a} -> ${JU_NEW_VERSION}".into(),
+        };
+        assert_eq!(expand_native_text(&config, &expander).unwrap(), ("Azul updated".into(), "n/a -> 21.0.2".into()));
+        let invalid = NativeNotificationConfig {
+            summary: "${MISSING}".into(),
+            body: "text".into(),
+        };
+        assert!(expand_native_text(&invalid, &expander).is_err());
     }
 }

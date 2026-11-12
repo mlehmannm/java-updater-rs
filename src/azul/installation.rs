@@ -199,7 +199,7 @@ impl Installation {
         let var_expander = VarExpander::new(var_resolvers);
 
         // process all commands
-        let commands: Vec<NotifyCommand> = self.config.on_failure.iter().map(NotifyCommand::from_config).collect();
+        let commands: Vec<Notification> = self.config.on_failure.iter().map(Notification::from_config).collect();
         for command in commands {
             // setup command
             let mut command = command.clone();
@@ -260,7 +260,7 @@ impl Installation {
         let var_expander = VarExpander::new(var_resolvers);
 
         // process all commands
-        let commands: Vec<NotifyCommand> = self.config.on_success.iter().map(NotifyCommand::from_config).collect();
+        let commands: Vec<Notification> = self.config.on_success.iter().map(Notification::from_config).collect();
         for command in commands {
             // setup command
             let mut command = command.clone();
@@ -321,11 +321,11 @@ impl Installation {
         let var_expander = VarExpander::new(var_resolvers);
 
         // process all commands
-        let commands: Vec<NotifyCommand> = self.config.on_update.iter().map(NotifyCommand::from_config).collect();
+        let commands: Vec<Notification> = self.config.on_update.iter().map(Notification::from_config).collect();
         for command in commands {
             // setup command
             let mut command = command.clone();
-            command.kind(NotifyKind::Success);
+            command.kind(NotifyKind::Update);
             command.env(ENV_JU_ARCH, env::consts::ARCH);
             command.env(ENV_JU_CONFIG_ARCH, &self.config.architecture);
             command.env(ENV_JU_CONFIG_DIRECTORY, &self.config.directory);

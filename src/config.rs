@@ -25,6 +25,26 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    /// Locations of command hooks using the deprecated implicit kind.
+    #[cfg(feature = "notify")]
+    fn legacy_notification_locations(&self) -> Vec<String> {
+        let mut locations = Vec::new();
+        for (installation_index, installation) in self.installations.iter().enumerate() {
+            for (hook, entries) in [
+                ("on-failure", &installation.on_failure),
+                ("on-success", &installation.on_success),
+                ("on-update", &installation.on_update),
+            ] {
+                for (entry_index, entry) in entries.iter().enumerate() {
+                    if matches!(entry, NotificationConfig::Command { implicit_kind: true, .. }) {
+                        locations.push(format!("installations[{installation_index}].{hook}[{entry_index}]"));
+                    }
+                }
+            }
+        }
+        locations
+    }
+
     /// Loads the configuration from the given filename.
     #[tracing::instrument(err, level = "trace")]
     pub(crate) fn load_from_file<P>(filename: P) -> anyhow::Result<Self>
@@ -36,6 +56,11 @@ impl Config {
         let de = serde_yaml::Deserializer::from_reader(config_file);
         let value = serde_yaml::Value::deserialize(de)?;
         let config: Config = serde_yaml::from_value(value)?;
+
+        #[cfg(feature = "notify")]
+        for location in config.legacy_notification_locations() {
+            tracing::warn!(%location, "missing notification kind; assuming command. Explicit kind will become mandatory in a future release; add kind: command");
+        }
 
         Ok(config)
     }
@@ -61,18 +86,18 @@ pub(crate) struct InstallationConfig {
     /// The major version of the installation (17, 21, etc.)
     #[serde(deserialize_with = "installation_version_deser")]
     pub(crate) version: String,
-    /// The command(s) executed on failure.
+    /// The notifications delivered on failure.
     #[cfg(feature = "notify")]
     #[serde(default, rename = "on-failure")]
-    pub(crate) on_failure: Vec<NotifyCommandConfig>,
-    /// The command(s) executed on success.
+    pub(crate) on_failure: Vec<NotificationConfig>,
+    /// The notifications delivered on success.
     #[cfg(feature = "notify")]
     #[serde(default, rename = "on-success")]
-    pub(crate) on_success: Vec<NotifyCommandConfig>,
-    /// The command(s) executed on update.
+    pub(crate) on_success: Vec<NotificationConfig>,
+    /// The notifications delivered on update.
     #[cfg(feature = "notify")]
     #[serde(default, rename = "on-update")]
-    pub(crate) on_update: Vec<NotifyCommandConfig>,
+    pub(crate) on_update: Vec<NotificationConfig>,
 }
 
 // Returns the default value for [InstallationConfig::architecture].
@@ -152,9 +177,58 @@ impl VarResolver for InstallationConfig {
     }
 }
 
+/// A command hook or native desktop notification.
+#[cfg(feature = "notify")]
+#[derive(Clone, Debug)]
+pub(crate) enum NotificationConfig {
+    Command {
+        config: NotifyCommandConfig,
+        implicit_kind: bool,
+    },
+    #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+    Native(NativeNotificationConfig),
+}
+
+#[cfg(feature = "notify")]
+impl<'de> Deserialize<'de> for NotificationConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut fields = serde_yaml::Mapping::deserialize(deserializer)?;
+        let kind = fields.remove(serde_yaml::Value::String("kind".into()));
+        let implicit_kind = kind.is_none();
+        let kind = match kind {
+            None => "command".to_owned(),
+            Some(serde_yaml::Value::String(kind)) => kind,
+            Some(_) => return Err(de::Error::custom("notification kind must be a string")),
+        };
+        let value = serde_yaml::Value::Mapping(fields);
+        match kind.as_str() {
+            "command" => Ok(Self::Command {
+                config: serde_yaml::from_value(value).map_err(de::Error::custom)?,
+                implicit_kind,
+            }),
+            #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+            "native" => serde_yaml::from_value(value).map(Self::Native).map_err(de::Error::custom),
+            #[cfg(not(any(target_os = "windows", feature = "native-notify")))]
+            "native" => Err(de::Error::custom("native notifications require the native-notify Cargo feature")),
+            _ => Err(de::Error::custom(format!("unknown notification kind '{kind}'; expected command or native"))),
+        }
+    }
+}
+
+/// Text for a native desktop notification, expanded before delivery.
+#[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeNotificationConfig {
+    /// Single-line notification title.
+    pub(crate) summary: String,
+    /// Notification message.
+    pub(crate) body: String,
+}
+
 /// The configuration for a notify command.
 #[cfg(feature = "notify")]
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct NotifyCommandConfig {
     /// The path to the executable.
@@ -173,6 +247,111 @@ mod tests {
     use std::env;
     use std::path::Path;
     use test_log::test;
+
+    #[test]
+    #[cfg(feature = "notify")]
+    fn notification_commands_and_legacy_locations() {
+        let yaml = r#"
+installations:
+  - vendor: azul
+    directory: tmp/java
+    type: jdk
+    version: 21
+    on-failure:
+      - path: legacy-tool
+    on-success:
+      - kind: command
+        path: explicit-tool
+        args: ["${JU_DIRECTORY}"]
+        directory: "${env.windir}"
+"#;
+        let config: Config = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.legacy_notification_locations(), ["installations[0].on-failure[0]"]);
+        let (command, implicit_kind) = match &config.installations[0].on_success[0] {
+            NotificationConfig::Command { config, implicit_kind } => (config, implicit_kind),
+            #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+            NotificationConfig::Native(_) => panic!("expected command"),
+        };
+        assert!(!implicit_kind);
+        assert_eq!(command.path, "explicit-tool");
+        assert_eq!(command.args, ["${JU_DIRECTORY}"]);
+        assert_eq!(command.directory.as_deref(), Some("${env.windir}"));
+    }
+
+    #[test]
+    #[cfg(feature = "notify")]
+    fn notification_rejects_invalid_entries() {
+        for yaml in [
+            "kind: unknown\npath: tool",
+            "kind: null\npath: tool",
+            "kind: 42\npath: tool",
+            "kind: command\nsummary: invalid",
+            "kind: command\npath: tool\nbody: invalid",
+            "path: tool\nargs: invalid",
+            "kind: command\nargs: []",
+            "kind: native\nsummary: title\nbody: text\npath: tool",
+        ] {
+            assert!(serde_yaml::from_str::<NotificationConfig>(yaml).is_err(), "accepted {yaml}");
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "notify", not(any(target_os = "windows", feature = "native-notify"))))]
+    fn native_notification_requires_feature() {
+        let error = serde_yaml::from_str::<NotificationConfig>("kind: native\nsummary: title\nbody: text").unwrap_err();
+        assert!(error.to_string().contains("native-notify Cargo feature"));
+    }
+
+    #[test]
+    #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+    fn native_fixture_supports_aliases() {
+        let filename = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/java-updater-native.yml");
+        let config = Config::load_from_file(filename).unwrap();
+        assert_eq!(config.legacy_notification_locations(), [] as [std::string::String; 0]);
+        let installation = &config.installations[0];
+        assert!(matches!(&installation.on_failure[0], NotificationConfig::Native(_)));
+        let NotificationConfig::Native(native) = &installation.on_update[0] else {
+            panic!("expected native");
+        };
+        assert_eq!(native.summary, "Java updated");
+        assert!(native.body.contains("${JU_NEW_VERSION}"));
+        assert_eq!(installation.on_update.len(), 1);
+        assert_eq!(installation.on_success.len(), 1);
+        let NotificationConfig::Native(success) = &installation.on_success[0] else {
+            panic!("expected native success notification");
+        };
+        assert_eq!(success.summary, "Java check completed");
+        assert!(success.body.contains("${JU_NEW_VERSION}"));
+        for yaml in [
+            "kind: native\nsummary: title",
+            "kind: native\nbody: text",
+            "kind: native\nsummary: title\nbody: text\nargs: []",
+        ] {
+            assert!(serde_yaml::from_str::<NotificationConfig>(yaml).is_err());
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+    fn mixed_notification_hooks() {
+        let yaml = r#"
+vendor: eclipse
+directory: tmp/java
+type: jdk
+version: 21
+on-update:
+  - kind: native
+    summary: Java updated
+    body: "${JU_NEW_VERSION}"
+  - kind: command
+    path: post-update-hook
+    args: ["${JU_DIRECTORY}"]
+"#;
+        let config: InstallationConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(config.on_update.len(), 2);
+        assert!(matches!(&config.on_update[0], NotificationConfig::Native(_)));
+        assert!(matches!(&config.on_update[1], NotificationConfig::Command { implicit_kind: false, .. }));
+    }
 
     #[test]
     fn parse_version_as_uint() {
@@ -295,7 +474,12 @@ mod tests {
     }
 
     #[cfg(feature = "notify")]
-    fn fixture_command(command: &NotifyCommandConfig) -> FixtureCommand {
+    fn fixture_command(notification: &NotificationConfig) -> FixtureCommand {
+        let command = match notification {
+            NotificationConfig::Command { config, .. } => config,
+            #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
+            NotificationConfig::Native(_) => panic!("expected command fixture"),
+        };
         FixtureCommand {
             args: command.args.clone(),
             directory: command.directory.clone(),

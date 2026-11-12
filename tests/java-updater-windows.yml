@@ -3,12 +3,14 @@ aliases:
   directory: &directory tmp/${JU_CONFIG_VENDOR}/${JU_CONFIG_ARCH}/${JU_CONFIG_VERSION}
   # https://github.com/vaskovsky/notify-send
   notify-on-failure: &notify-on-failure
+    kind: command
     path: D:\dev\src\notify-send\notify-send.exe
     args:
       - "failed"
       - "${JU_ERROR}\n${JU_DIRECTORY} [${JU_VENDOR_NAME} (${JU_VENDOR_ID})]"
     directory: "${env.windir}"
   notify-on-update: &notify-on-update
+    kind: command
     path: D:\dev\src\notify-send\notify-send.exe
     args:
       - "updated"
@@ -40,11 +42,13 @@ installations:
     on-failure:
       - *notify-on-failure
     on-success:
-      - path: powershell.exe
+      - kind: command
+        path: powershell.exe
         args:
           # set JAVA_HOME_17 for the current user
           - "[System.Environment]::SetEnvironmentVariable('JAVA_HOME_${JU_CONFIG_VERSION}', '${JU_DIRECTORY}', 'User')"
-      - path: powershell.exe
+      - kind: command
+        path: powershell.exe
         args:
           # set JAVA_HOME for the current user
           - "[System.Environment]::SetEnvironmentVariable('JAVA_HOME', '${JU_DIRECTORY}', 'User')"
@@ -59,7 +63,8 @@ installations:
     on-failure:
       - *notify-on-failure
     on-success:
-      - path: powershell.exe
+      - kind: command
+        path: powershell.exe
         args:
           # set JAVA_HOME_21 for the current user
           - "[System.Environment]::SetEnvironmentVariable('JAVA_HOME_${JU_CONFIG_VERSION}', '${JU_DIRECTORY}', 'User')"

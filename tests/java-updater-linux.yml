@@ -4,11 +4,13 @@ aliases:
   # Fedora: sudo dnf install libnotify
   # Debian: sudo apt install notify-send
   notify-on-failure: &notify-on-failure
+    kind: command
     path: notify-send
     args:
       - "failed"
       - "${JU_ERROR}\n${JU_DIRECTORY} [${JU_VENDOR_NAME} (${JU_VENDOR_ID})]"
   notify-on-update: &notify-on-update
+    kind: command
     path: notify-send
     args:
       - "updated"

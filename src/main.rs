@@ -54,9 +54,8 @@ fn main() {
     if let Err(err) = internal_main() {
         eprintln!("Failed! err = {err:#?}");
         std::process::exit(EXIT_NOK);
-    } else {
-        std::process::exit(EXIT_OK);
     }
+    std::process::exit(EXIT_OK);
 }
 
 // Internal main entry point for the application.
