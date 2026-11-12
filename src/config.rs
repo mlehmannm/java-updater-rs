@@ -245,6 +245,7 @@ mod tests {
 
     use super::*;
     use std::env;
+    #[cfg(feature = "notify")]
     use std::path::Path;
     use test_log::test;
 

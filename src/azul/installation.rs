@@ -6,6 +6,7 @@ use crate::meta::*;
 use crate::notify::*;
 use crate::package::*;
 use crate::terminal::*;
+#[cfg(feature = "notify")]
 use crate::vars::*;
 use crate::vendor::*;
 use anyhow::anyhow;

@@ -3,6 +3,7 @@
 //! This module contains basic support for variable resolvers and an implementation of the same to resolve environment variables.
 
 use std::borrow::Cow;
+#[cfg(any(feature = "notify", test))]
 use std::collections::HashMap;
 use std::env;
 use std::fmt;
@@ -124,11 +125,13 @@ impl VarResolver for RustEnvVarResolver {
 }
 
 /// [`VarResolver`] implementation for simple variables.
+#[cfg(any(feature = "notify", test))]
 #[derive(Debug)]
 pub(crate) struct SimpleVarResolver<'a> {
     vars: HashMap<Cow<'a, str>, String>,
 }
 
+#[cfg(any(feature = "notify", test))]
 impl<'a> SimpleVarResolver<'a> {
     /// Constructs a new `SimpleVarResolver`.
     pub(crate) fn new() -> Self {
@@ -145,6 +148,7 @@ impl<'a> SimpleVarResolver<'a> {
     }
 }
 
+#[cfg(any(feature = "notify", test))]
 impl VarResolver for SimpleVarResolver<'_> {
     #[tracing::instrument(level = "trace", ret)]
     fn resolve_var(&self, v: &str) -> Result<String, VarError> {
