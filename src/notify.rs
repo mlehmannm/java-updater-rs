@@ -5,41 +5,58 @@
 #[cfg(all(feature = "notify", target_os = "windows"))]
 mod windows;
 
-use crate::config::NotificationConfig;
+#[cfg(any(target_os = "windows", feature = "native-notify"))]
+use crate::config::NativeNotificationConfig;
+use crate::config::{NotificationConfig, NotifyCommandConfig};
 use crate::vars::VarExpander;
 use anyhow::Context;
+use anyhow::Result as AnyResult;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use tracing::error;
 
 /// Environment variable holding the runtime architecture.
 pub(crate) const ENV_JU_ARCH: &str = "JU_ARCH";
+
 /// Environment variable holding the configured target architecture.
 pub(crate) const ENV_JU_CONFIG_ARCH: &str = "JU_CONFIG_ARCH";
+
 /// Environment variable holding the raw configured directory.
 pub(crate) const ENV_JU_CONFIG_DIRECTORY: &str = "JU_CONFIG_DIRECTORY";
+
 /// Environment variable holding the configured package type.
 pub(crate) const ENV_JU_CONFIG_TYPE: &str = "JU_CONFIG_TYPE";
+
 /// Environment variable holding the configured vendor.
 pub(crate) const ENV_JU_CONFIG_VENDOR: &str = "JU_CONFIG_VENDOR";
+
 /// Environment variable holding the configured Java version.
 pub(crate) const ENV_JU_CONFIG_VERSION: &str = "JU_CONFIG_VERSION";
+
 /// Environment variable holding the installation directory.
 pub(crate) const ENV_JU_DIRECTORY: &str = "JU_DIRECTORY";
+
 /// Environment variable holding the failure error.
 pub(crate) const ENV_JU_ERROR: &str = "JU_ERROR";
+
 /// Environment variable holding the runtime operating-system family.
 pub(crate) const ENV_JU_FAMILY: &str = "JU_FAMILY";
+
 /// Environment variable holding the newly installed Java version.
 pub(crate) const ENV_JU_NEW_VERSION: &str = "JU_NEW_VERSION";
+
 /// Environment variable holding the previously installed Java version.
 pub(crate) const ENV_JU_OLD_VERSION: &str = "JU_OLD_VERSION";
+
 /// Environment variable holding the runtime operating system.
 pub(crate) const ENV_JU_OS: &str = "JU_OS";
+
 /// Environment variable holding the package type.
 pub(crate) const ENV_JU_TYPE: &str = "JU_TYPE";
+
 /// Environment variable holding the vendor identifier.
 pub(crate) const ENV_JU_VENDOR_ID: &str = "JU_VENDOR_ID";
+
 /// Environment variable holding the vendor name.
 pub(crate) const ENV_JU_VENDOR_NAME: &str = "JU_VENDOR_NAME";
 
@@ -48,8 +65,10 @@ pub(crate) const ENV_JU_VENDOR_NAME: &str = "JU_VENDOR_NAME";
 pub(crate) enum NotifyKind {
     /// Failure
     Failure,
+
     /// Success
     Success,
+
     /// Update
     Update,
 }
@@ -57,10 +76,13 @@ pub(crate) enum NotifyKind {
 // A configured notification and its event context.
 #[derive(Clone, Debug)]
 pub(crate) struct Notification {
+    /// Configuration used to perform this operation.
     config: NotificationConfig,
-    // The environment for the executable.
+
+    /// Environment values supplied to the hook process.
     env: HashMap<String, String>,
-    // The kind of notification.
+
+    /// Update event that triggered the notification.
     kind: Option<NotifyKind>,
 }
 
@@ -102,14 +124,14 @@ impl Notification {
 
     // Dispatches to the configured notification backend.
     #[tracing::instrument(level = "trace")]
-    fn execute_inner(&self, var_expander: &VarExpander) -> anyhow::Result<()> {
+    fn execute_inner(&self, var_expander: &VarExpander) -> AnyResult<()> {
         match &self.config {
             NotificationConfig::Command { config, .. } => self.execute_command(config, var_expander),
             #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
             NotificationConfig::Native(config) => {
                 let (summary, body) = expand_native_text(config, var_expander)?;
                 let mut notification = notify_rust::Notification::new();
-                notification.summary(&summary).body(&body);
+                notification.body(&body).summary(&summary);
                 #[cfg(target_os = "windows")]
                 windows::prepare_notification(&mut notification)?;
                 notification.show()?;
@@ -118,7 +140,8 @@ impl Notification {
         }
     }
 
-    fn execute_command(&self, config: &crate::config::NotifyCommandConfig, var_expander: &VarExpander) -> anyhow::Result<()> {
+    /// Expands hook arguments and starts the external command.
+    fn execute_command(&self, config: &NotifyCommandConfig, var_expander: &VarExpander) -> AnyResult<()> {
         // prepare command
         let path = var_expander.expand(&config.path)?;
         let mut cmd = Command::new(path.as_ref());
@@ -133,8 +156,8 @@ impl Notification {
         for (key, val) in &self.env {
             cmd.env(key, val);
         }
-        cmd.stdin(Stdio::null()); // disconnect from self
         cmd.stderr(Stdio::null()); // disconnect from self
+        cmd.stdin(Stdio::null()); // disconnect from self
         cmd.stdout(Stdio::null()); // disconnect from self
 
         // execute command (use spawn to not block this thread)
@@ -146,7 +169,7 @@ impl Notification {
 
 /// Expand text separately from OS delivery so it can be checked without a desktop session.
 #[cfg(all(feature = "notify", any(target_os = "windows", feature = "native-notify")))]
-fn expand_native_text(config: &crate::config::NativeNotificationConfig, expander: &VarExpander) -> anyhow::Result<(String, String)> {
+fn expand_native_text(config: &NativeNotificationConfig, expander: &VarExpander) -> AnyResult<(String, String)> {
     Ok((expander.expand(&config.summary)?.into_owned(), expander.expand(&config.body)?.into_owned()))
 }
 
@@ -154,15 +177,16 @@ fn expand_native_text(config: &crate::config::NativeNotificationConfig, expander
 mod tests {
     use super::*;
     use crate::config::NativeNotificationConfig;
-    use crate::vars::{SimpleVarResolver, VarExpander};
+    use crate::vars::{SimpleVarResolver, VarExpander, VarResolver};
     use std::rc::Rc;
 
+    /// Expands event variables and defaults while rejecting unresolved text.
     #[test]
     fn native_text_expands_event_variables_and_defaults() {
         let mut resolver = SimpleVarResolver::new();
         resolver.insert("JU_VENDOR_NAME", "Azul");
         resolver.insert("JU_NEW_VERSION", "21.0.2");
-        let expander = VarExpander::new(vec![Rc::new(resolver) as Rc<dyn crate::vars::VarResolver>]);
+        let expander = VarExpander::new(vec![Rc::new(resolver) as Rc<dyn VarResolver>]);
         let config = NativeNotificationConfig {
             summary: "${JU_VENDOR_NAME} updated".into(),
             body: "${JU_OLD_VERSION:-n/a} -> ${JU_NEW_VERSION}".into(),

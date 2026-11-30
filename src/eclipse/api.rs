@@ -1,32 +1,42 @@
-use super::*;
+use super::API_URL;
+use anyhow::Result as AnyResult;
 use anyhow::anyhow;
 use reqwest::Url;
+use reqwest::blocking::Client;
 use semver::Version;
 use serde::Deserialize;
+use serde_json::{Deserializer as JsonDeserializer, Value as JsonValue};
 use std::env;
 use tracing::trace;
 
 /// The request to retrieve the metadata.
 pub(super) struct MetadataRequest {
+    /// Target CPU architecture requested from the vendor.
     pub(super) arch: String,
+
+    /// Target operating system requested from the vendor.
     pub(super) os: String,
+
+    /// Requested Java package kind, such as JDK or JRE.
     pub(super) package_type: String,
+
+    /// Java version requested or returned by the vendor.
     pub(super) version: String,
 }
 
 impl MetadataRequest {
     // Query the API for all relevant data.
-    pub(super) fn query(&self) -> anyhow::Result<MetadataResponse> {
+    pub(super) fn query(&self) -> AnyResult<MetadataResponse> {
         let url = self.query_url()?;
         trace!(?url);
-        let client = reqwest::blocking::Client::new();
+        let client = Client::new();
         let response = client
             .get(url) //
             .header(reqwest::header::ACCEPT, "application/json") //
             .send()?;
         let bytes = response.bytes()?;
-        let mut de = serde_json::Deserializer::from_slice(&bytes);
-        let response: serde_json::Value = Deserialize::deserialize(&mut de)?;
+        let mut de = JsonDeserializer::from_slice(&bytes);
+        let response: JsonValue = Deserialize::deserialize(&mut de)?;
         trace!("response = {response:#?}");
 
         // check structure of response
@@ -79,7 +89,7 @@ impl MetadataRequest {
     }
 
     // Build the query URL to search for packages.
-    fn query_url(&self) -> anyhow::Result<Url> {
+    fn query_url(&self) -> AnyResult<Url> {
         let mut version = self.version();
         version.push('/');
         let url = Url::parse(API_URL)?;
@@ -110,6 +120,7 @@ impl MetadataRequest {
     // Returns the requested operating system for the package.
     fn os(&self) -> String {
         let os = self.os.trim();
+
         if os.is_empty() { env::consts::OS.to_lowercase() } else { os.to_lowercase() }
     }
 
@@ -121,6 +132,7 @@ impl MetadataRequest {
         }
 
         let package_type = package_type.to_lowercase();
+
         match package_type.as_str() {
             "jdk" | "jre" => package_type,
             _ => "jdk".to_string(), // default to JDK
@@ -130,23 +142,30 @@ impl MetadataRequest {
     // Returns the requested (major) version for the package.
     fn version(&self) -> String {
         let version = self.version.trim();
+
         if version.is_empty() { "17".to_string() } else { version.to_lowercase() }
     }
 }
 
 /// The response to the [`MetadataRequest`].
 pub(super) struct MetadataResponse {
+    /// Expected SHA-256 digest of the package archive.
     pub(super) checksum: String,
+
+    /// Vendor download URL for the selected package.
     pub(super) url: String,
+
+    /// Java version requested or returned by the vendor.
     pub(super) version: Version,
 }
 
 #[cfg(test)]
 mod tests {
 
-    use super::*;
+    use super::MetadataRequest;
     use test_log::test;
 
+    /// Checks normalize i686 architecture.
     #[test]
     fn test_normalize_i686_architecture() {
         let request = MetadataRequest {
@@ -158,6 +177,7 @@ mod tests {
         assert_eq!("x32", request.arch());
     }
 
+    /// Checks normalize x86 64 architecture.
     #[test]
     fn test_normalize_x86_64_architecture() {
         let request = MetadataRequest {
@@ -169,6 +189,7 @@ mod tests {
         assert_eq!("x64", request.arch());
     }
 
+    /// Checks query x32 architecture.
     #[test]
     fn test_query_x32_architecture() {
         let request = MetadataRequest {
@@ -178,9 +199,11 @@ mod tests {
             version: "17".to_string(),
         };
         let _result = request.query().expect("Failed to query");
+
         // TODO check response
     }
 
+    /// Checks query x64 architecture.
     #[test]
     fn test_query_x64_architecture() {
         let request = MetadataRequest {
@@ -190,9 +213,11 @@ mod tests {
             version: "25".to_string(),
         };
         let _result = request.query().expect("Failed to query");
+
         // TODO check response
     }
 
+    /// Checks query aarch64 architecture.
     #[test]
     fn test_query_aarch64_architecture() {
         let request = MetadataRequest {
@@ -202,6 +227,7 @@ mod tests {
             version: "17".to_string(),
         };
         let _result = request.query().expect("Failed to query");
+
         // TODO check response
     }
 }

@@ -15,7 +15,10 @@ use std::rc::Rc;
 pub(crate) enum VarError {
     /// The specified variable is not present.
     #[error("variable '{0}' not found")]
-    NotPresent(String),
+    NotPresent(
+        /// Variable name for which no replacement was found.
+        String,
+    ),
 }
 
 /// Trait for variable resolvers.
@@ -29,6 +32,7 @@ pub(crate) trait VarResolver: fmt::Debug {
 pub(crate) struct AsIsVarResolver;
 
 impl VarResolver for AsIsVarResolver {
+    /// Resolves a variable name through this resolver.
     fn resolve_var(&self, v: &str) -> Result<String, VarError> {
         Ok(format!("${{{v}}}"))
     }
@@ -37,6 +41,7 @@ impl VarResolver for AsIsVarResolver {
 /// [`VarResolver`] implementation that combines other variable resolvers.
 #[derive(Debug)]
 pub(crate) struct CombinedVarResolver {
+    /// Variable resolvers consulted in priority order.
     resolvers: Vec<Rc<dyn VarResolver>>,
 }
 
@@ -53,6 +58,7 @@ impl CombinedVarResolver {
 }
 
 impl VarResolver for CombinedVarResolver {
+    /// Resolves a variable name through this resolver.
     #[tracing::instrument(level = "trace", ret)]
     fn resolve_var(&self, v: &str) -> Result<String, VarError> {
         for resolver in &self.resolvers {
@@ -70,6 +76,7 @@ impl VarResolver for CombinedVarResolver {
 pub(crate) struct OsEnvVarResolver;
 
 impl VarResolver for OsEnvVarResolver {
+    /// Resolves a variable name through this resolver.
     #[tracing::instrument(level = "trace", ret)]
     fn resolve_var(&self, v: &str) -> Result<String, VarError> {
         if let Ok(val) = env::var(v) {
@@ -83,8 +90,11 @@ impl VarResolver for OsEnvVarResolver {
 /// [`VarResolver`] that first removes the given prefix from the variable and then delegates to the given resolver.
 #[derive(Debug)]
 pub(crate) struct PrefixedVarResolver {
-    resolver: Rc<dyn VarResolver>,
+    /// Namespace removed before delegating variable lookup.
     prefix: String,
+
+    /// Resolver responsible for delegated variable lookup.
+    resolver: Rc<dyn VarResolver>,
 }
 
 impl PrefixedVarResolver {
@@ -98,6 +108,7 @@ impl PrefixedVarResolver {
 }
 
 impl VarResolver for PrefixedVarResolver {
+    /// Resolves a variable name through this resolver.
     #[tracing::instrument(level = "trace", ret)]
     fn resolve_var(&self, v: &str) -> Result<String, VarError> {
         if let Some(v) = v.strip_prefix(&self.prefix) {
@@ -113,6 +124,7 @@ impl VarResolver for PrefixedVarResolver {
 pub(crate) struct RustEnvVarResolver;
 
 impl VarResolver for RustEnvVarResolver {
+    /// Resolves a variable name through this resolver.
     #[tracing::instrument(level = "trace", ret)]
     fn resolve_var(&self, v: &str) -> Result<String, VarError> {
         match v {
@@ -128,6 +140,7 @@ impl VarResolver for RustEnvVarResolver {
 #[cfg(any(feature = "notify", test))]
 #[derive(Debug)]
 pub(crate) struct SimpleVarResolver<'a> {
+    /// Registered variable names and their replacement values.
     vars: HashMap<Cow<'a, str>, String>,
 }
 
@@ -150,6 +163,7 @@ impl<'a> SimpleVarResolver<'a> {
 
 #[cfg(any(feature = "notify", test))]
 impl VarResolver for SimpleVarResolver<'_> {
+    /// Resolves a variable name through this resolver.
     #[tracing::instrument(level = "trace", ret)]
     fn resolve_var(&self, v: &str) -> Result<String, VarError> {
         match self.vars.get(v) {
@@ -162,7 +176,7 @@ impl VarResolver for SimpleVarResolver<'_> {
 /// Expands variables in strings with the help of variable resolvers.
 #[derive(Debug)]
 pub(crate) struct VarExpander {
-    // The array with variable resolvers.
+    /// Resolver responsible for delegated variable lookup.
     #[doc(hidden)]
     resolver: CombinedVarResolver,
 }
@@ -212,8 +226,12 @@ impl VarExpander {
 mod tests {
 
     use super::*;
+    use std::borrow::Cow;
+    use std::env;
+    use std::rc::Rc;
     use test_log::test;
 
+    /// Preserves an unresolved variable as a placeholder.
     #[test]
     fn as_is_var_resolver() {
         let resolver = AsIsVarResolver;
@@ -221,6 +239,7 @@ mod tests {
         assert_eq!(resolved, "${abc.def}");
     }
 
+    /// Resolves an existing operating-system environment variable.
     #[test]
     fn env_var_resolver_known_var() {
         unsafe { env::set_var("MY_SHELL_VAR1", "MY_SHELL_VAL") };
@@ -229,6 +248,7 @@ mod tests {
         assert_eq!(resolved, "MY_SHELL_VAL");
     }
 
+    /// Reports the name of a missing environment variable.
     #[test]
     fn env_var_resolver_unknown_var() {
         unsafe { env::remove_var("MY_SHELL_VAR2") };
@@ -241,6 +261,7 @@ mod tests {
         assert!(failed);
     }
 
+    /// Resolves the runtime CPU architecture.
     #[test]
     fn rust_env_var_resolver_arch() {
         let resolver = RustEnvVarResolver;
@@ -248,6 +269,7 @@ mod tests {
         assert_eq!(resolved, env::consts::ARCH);
     }
 
+    /// Resolves the runtime operating-system family.
     #[test]
     fn rust_env_var_resolver_family() {
         let resolver = RustEnvVarResolver;
@@ -255,6 +277,7 @@ mod tests {
         assert_eq!(resolved, env::consts::FAMILY);
     }
 
+    /// Resolves the runtime operating system.
     #[test]
     fn rust_env_var_resolver_os() {
         let resolver = RustEnvVarResolver;
@@ -262,6 +285,7 @@ mod tests {
         assert_eq!(resolved, env::consts::OS);
     }
 
+    /// Resolves a registered variable with a borrowed name.
     #[test]
     fn simple_var_resolver_known_var() {
         let mut resolver = SimpleVarResolver::new();
@@ -270,6 +294,7 @@ mod tests {
         assert_eq!(resolved, "baz");
     }
 
+    /// Resolves a registered variable with an owned name.
     #[test]
     fn simple_var_resolver_owned_key() {
         let mut resolver = SimpleVarResolver::new();
@@ -278,6 +303,7 @@ mod tests {
         assert_eq!(resolved, "baz");
     }
 
+    /// Reports the name of an unregistered variable.
     #[test]
     fn simple_var_resolver_unknown_var() {
         let mut resolver = SimpleVarResolver::new();
@@ -290,6 +316,7 @@ mod tests {
         assert!(failed);
     }
 
+    /// Builds variable resolvers used by the expansion tests.
     #[expect(clippy::similar_names)]
     fn var_expander() -> VarExpander {
         let mut foo_resolver = SimpleVarResolver::new();
@@ -300,9 +327,11 @@ mod tests {
         buz_resolver.insert("buz", "${buz}");
         let env_var_resolver = PrefixedVarResolver::new("env.", Rc::new(OsEnvVarResolver));
         let var_resolvers: [Rc<dyn VarResolver>; 4] = [Rc::new(foo_resolver), Rc::new(baz_resolver), Rc::new(buz_resolver), Rc::new(env_var_resolver)];
+
         VarExpander::new(var_resolvers)
     }
 
+    /// Expands a namespaced environment variable in a placeholder.
     #[test]
     fn var_expander_known_env_var() {
         unsafe { env::set_var("MY_SHELL_VAR3", "MY_SHELL_VAL") };
@@ -310,6 +339,7 @@ mod tests {
         assert_eq!(expanded, Cow::Borrowed("MY_SHELL_VAL"));
     }
 
+    /// Propagates missing environment variables during expansion.
     #[test]
     fn var_expander_unknown_env_var() {
         unsafe { env::remove_var("MY_SHELL_VAR4") };
@@ -321,24 +351,28 @@ mod tests {
         assert!(failed);
     }
 
+    /// Replaces a placeholder with its registered value.
     #[test]
     fn var_expander_known_simple_var() {
         let expanded = var_expander().expand("${foo}").unwrap();
         assert_eq!(expanded, Cow::Borrowed("bar"));
     }
 
+    /// Stops expansion when a variable resolves to its own placeholder.
     #[test]
     fn var_expander_known_simple_var_buz() {
         let expanded = var_expander().expand("${buz}").unwrap();
         assert_eq!(expanded, Cow::Borrowed("${buz}"));
     }
 
+    /// Recursively expands placeholders in replacement values.
     #[test]
     fn var_expander_known_simple_var_nested() {
         let expanded = var_expander().expand("${baz}").unwrap();
         assert_eq!(expanded, Cow::Borrowed("bar"));
     }
 
+    /// Reports unknown variables encountered during expansion.
     #[test]
     fn var_expander_unknown_simple_var() {
         let expanded = var_expander().expand("${xyz}");

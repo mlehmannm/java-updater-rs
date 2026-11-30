@@ -1,5 +1,5 @@
-use super::api::*;
-use super::*;
+use super::ARCHIVE_TYPE;
+use super::api::{MetadataRequest, MetadataResponse};
 use crate::config::*;
 use crate::meta::*;
 #[cfg(feature = "notify")]
@@ -9,19 +9,34 @@ use crate::terminal::*;
 #[cfg(feature = "notify")]
 use crate::vars::*;
 use crate::vendor::*;
+#[cfg(feature = "notify")]
+use anyhow::Error as AnyError;
+use anyhow::Result as AnyResult;
 use anyhow::anyhow;
+#[cfg(feature = "notify")]
+use semver::Version;
+use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
 use tracing::{trace, warn};
 
 /// The installation contains everything to materialise a java package (JDK or JRE) to disc.
 #[derive(Debug)]
 pub(super) struct Installation {
+    /// Configuration used to perform this operation.
     config: Rc<InstallationConfig>,
+
+    /// Whether installation changes are only simulated.
     dry_run: bool,
+
+    /// Target operating system requested from the vendor.
     os: String,
+
+    /// Filesystem location or executable path used by this operation.
     path: PathBuf,
+
+    /// Vendor responsible for this Java installation.
     vendor: Vendor,
 }
 
@@ -101,7 +116,7 @@ impl Installation {
 
     // Set up the installation internally.
     #[tracing::instrument(level = "trace", skip(self))]
-    fn setup_inner(&self, metadata: Option<Metadata>) -> anyhow::Result<Option<Metadata>> {
+    fn setup_inner(&self, metadata: Option<Metadata>) -> AnyResult<Option<Metadata>> {
         let latest = self.query_latest()?;
         let download = if let Some(ref metadata) = metadata {
             if latest.version > metadata.version {
@@ -136,7 +151,7 @@ impl Installation {
 
     // Load local metadata.
     #[tracing::instrument(level = "trace", skip(self))]
-    fn load_metadata(&self) -> anyhow::Result<Metadata> {
+    fn load_metadata(&self) -> AnyResult<Metadata> {
         let filename = self.path.join(METADATA_DIR).join(METADATA_FILE);
         let metadata = Metadata::load(filename)?;
         if self.vendor.id() != metadata.vendor {
@@ -148,29 +163,31 @@ impl Installation {
 
     // Query latest metadata.
     #[tracing::instrument(level = "trace", skip(self))]
-    fn query_latest(&self) -> anyhow::Result<MetadataResponse> {
+    fn query_latest(&self) -> AnyResult<MetadataResponse> {
         let req = MetadataRequest {
             arch: self.config.architecture.clone(),
             os: self.os.clone(),
             package_type: self.config.package_type.clone(),
             version: self.config.version.clone(),
         };
+
         req.query()
     }
 
     // Saves local metadata.
     #[tracing::instrument(level = "trace", skip(self))]
-    fn save_metadata(&self, metadata: &Metadata) -> anyhow::Result<()> {
+    fn save_metadata(&self, metadata: &Metadata) -> AnyResult<()> {
         let metadata_dir = self.path.join(METADATA_DIR);
         fs::create_dir_all(&metadata_dir)?;
         let filename = metadata_dir.join(METADATA_FILE);
+
         metadata.save(filename)
     }
 
     // Notify in case of failure.
     #[cfg(feature = "notify")]
     #[tracing::instrument(level = "trace", skip(self))]
-    fn notify_on_failure(&self, old: Option<&semver::Version>, err: &anyhow::Error) {
+    fn notify_on_failure(&self, old: Option<&Version>, err: &AnyError) {
         if self.config.on_failure.is_empty() {
             return;
         }
@@ -231,7 +248,7 @@ impl Installation {
     // Notify in case of success.
     #[cfg(feature = "notify")]
     #[tracing::instrument(level = "trace", skip(self))]
-    fn notify_on_success(&self, old: Option<&semver::Version>, new: &semver::Version) {
+    fn notify_on_success(&self, old: Option<&Version>, new: &Version) {
         if self.config.on_success.is_empty() {
             return;
         }
@@ -292,7 +309,7 @@ impl Installation {
     // Notify in case of update.
     #[cfg(feature = "notify")]
     #[tracing::instrument(level = "trace", skip(self))]
-    fn notify_on_update(&self, old: Option<&semver::Version>, new: &semver::Version) {
+    fn notify_on_update(&self, old: Option<&Version>, new: &Version) {
         if self.config.on_update.is_empty() {
             return;
         }

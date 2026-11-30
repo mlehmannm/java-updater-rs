@@ -10,11 +10,10 @@ mod api;
 #[doc(hidden)]
 mod installation;
 
-use self::installation::*;
+use self::installation::Installation;
 use crate::args::*;
 use crate::config::InstallationConfig;
-use std::env;
-use std::path::{self, Path};
+use std::path::Path;
 use std::rc::Rc;
 
 // Base URL for the API endpoint.

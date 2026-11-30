@@ -16,14 +16,6 @@ use windows_registry::LOCAL_MACHINE;
 use winresource::WindowsResource;
 
 #[cfg(windows)]
-const RES_TARGET: &str = "res";
-#[cfg(windows)]
-const EXE_ICO_SOURCE: &str = "res/svg/exe.svg";
-#[cfg(windows)]
-const EXE_ICO_TARGET: &str = "res/exe.ico";
-#[cfg(windows)]
-const EXE_MANIFEST: &str = "res/exe.manifest";
-#[cfg(windows)]
 const CONVERT_EXE: &str = "convert.exe";
 #[cfg(windows)]
 const ENV_MAGICK_HOME: &str = "MAGICK_HOME";
@@ -32,12 +24,21 @@ const ENV_VERGEN_GIT_DIRTY: &str = "VERGEN_GIT_DIRTY";
 #[cfg(windows)]
 const ENV_VERGEN_GIT_SHA: &str = "VERGEN_GIT_SHA";
 #[cfg(windows)]
+const EXE_ICO_SOURCE: &str = "res/svg/exe.svg";
+#[cfg(windows)]
+const EXE_ICO_TARGET: &str = "res/exe.ico";
+#[cfg(windows)]
+const EXE_MANIFEST: &str = "res/exe.manifest";
+#[cfg(windows)]
 const MAGICK_EXE: &str = "magick.exe";
+#[cfg(windows)]
+const RES_TARGET: &str = "res";
 
 // Main entry point for the build script.
 fn main() -> Result<(), Box<dyn Error>> {
     // fetch some version information
     let mut emitter = Emitter::default();
+
     // Allow sandboxed development builds to use fallback values, but keep release and install builds strict.
     if std::env::var("PROFILE").as_deref() != Ok("release") {
         emitter.default_on_error();
@@ -67,10 +68,10 @@ fn include_windows_resources() -> Result<(), Box<dyn Error>> {
     let git_sha = std::env::var(ENV_VERGEN_GIT_SHA).unwrap_or_else(|_| "unknown".to_string());
     let file_description = format!("Java Updater (git/{git_sha}{git_dirty_suffix})");
     WindowsResource::new() //
-        .set_icon(EXE_ICO_TARGET) //
-        .set_manifest_file(EXE_MANIFEST) //
-        .set_language(0x0407) // German (Germany)
         .set("FileDescription", &file_description)
+        .set_icon(EXE_ICO_TARGET) //
+        .set_language(0x0407) // German (Germany)
+        .set_manifest_file(EXE_MANIFEST) //
         .compile()?;
 
     // don't rebuild when nothing changed
@@ -90,15 +91,15 @@ fn svg_to_ico(input: &str, output: &str) -> Result<(), Box<dyn Error>> {
     }
 
     let status = find_convert()? //
-        .stdin(Stdio::null()) // disconnect from process
-        .stderr(Stdio::null()) // disconnect from process
-        .stdout(Stdio::null()) // disconnect from process
         .args(["-density", "256x256"]) //
         .args(["-background", "transparent"]) //
         .arg(input) //
         .args(["-define", "icon:auto-resize=256,64,48,40,32,24,20,16"]) //
         .args(["-compress", "none"])
         .arg(output) //
+        .stderr(Stdio::null()) // disconnect from process
+        .stdin(Stdio::null()) // disconnect from process
+        .stdout(Stdio::null()) // disconnect from process
         .status()
         .inspect(|rc| println!("cargo:warning={CONVERT_EXE} returned {rc:?}!"))?;
     if !status.success() {
@@ -118,6 +119,7 @@ where
     use std::time::SystemTime;
 
     let out_meta = fs::metadata(output);
+
     if let Ok(meta) = out_meta {
         let now = SystemTime::now();
         let output_mtime = meta.modified()?;
@@ -139,6 +141,7 @@ where
     }
 }
 
+/// Finds an `ImageMagick` command using the registry or environment.
 #[cfg(windows)]
 fn find_convert() -> Result<Command, Box<dyn Error>> {
     if let Ok(convert) = find_convert_reg() {
@@ -148,6 +151,7 @@ fn find_convert() -> Result<Command, Box<dyn Error>> {
     find_convert_env()
 }
 
+/// Finds `ImageMagick` in its Windows registry installation entry.
 #[cfg(windows)]
 fn find_convert_reg() -> Result<Command, Box<dyn Error>> {
     let bin_path = LOCAL_MACHINE.open(r"Software\ImageMagick\Current")?.get_string("BinPath")?;
@@ -168,6 +172,7 @@ fn find_convert_reg() -> Result<Command, Box<dyn Error>> {
     Ok(command)
 }
 
+/// Finds `ImageMagick` beneath the configured installation directory.
 #[cfg(windows)]
 fn find_convert_env() -> Result<Command, Box<dyn Error>> {
     let home = std::env::var(ENV_MAGICK_HOME)?;

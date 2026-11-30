@@ -22,11 +22,14 @@ use crate::config::*;
 use crate::terminal::*;
 use crate::vendor::*;
 use crate::version::*;
+use anyhow::Result as AnyResult;
 use clap::Parser;
+use std::num::NonZeroUsize;
 use std::path::{self, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 use threadpool::ThreadPool;
 use time::format_description::FormatItem;
@@ -36,13 +39,13 @@ use tracing::level_filters::LevelFilter;
 use tracing::{debug, trace};
 use tracing_subscriber::EnvFilter;
 
-// Exit code used in case there were no errors.
-#[doc(hidden)]
-const EXIT_OK: i32 = 0;
-
 // Exit code used in case of errors.
 #[doc(hidden)]
 const EXIT_NOK: i32 = 1;
+
+// Exit code used in case there were no errors.
+#[doc(hidden)]
+const EXIT_OK: i32 = 0;
 
 /// Main entry point for the application.
 fn main() {
@@ -60,7 +63,7 @@ fn main() {
 
 // Internal main entry point for the application.
 #[doc(hidden)]
-fn internal_main() -> anyhow::Result<()> {
+fn internal_main() -> AnyResult<()> {
     // remember start date/time
     let start = Instant::now();
 
@@ -95,6 +98,7 @@ fn internal_main() -> anyhow::Result<()> {
     let Some(basedir) = config_path.parent() else {
         let message = "Failed to determine base directory!";
         println!("{}", ATTENTION_COLOR.paint(message));
+
         return Ok(());
     };
     debug!(basedir = %basedir.display());
@@ -149,10 +153,13 @@ const THREADS_FACTOR: usize = 2;
 fn num_threads(threads: Option<usize>) -> usize {
     // at least one thread
     let min_threads = 1;
+
     // at most max_threads
-    let max_threads = std::thread::available_parallelism().map_or(min_threads, std::num::NonZeroUsize::get);
+    let max_threads = available_parallelism().map_or(min_threads, NonZeroUsize::get);
+
     // most of the tasks are I/O bound, so we can use more threads than available parallelism
     let max_threads = max_threads * THREADS_FACTOR;
+
     threads.unwrap_or(max_threads).clamp(min_threads, max_threads)
 }
 
@@ -163,6 +170,7 @@ fn format_elapsed(elapsed: Duration) -> String {
     let elapsed = Duration::from_secs(elapsed.as_secs());
 
     // format the remaining duration
+
     humantime::format_duration(elapsed).to_string()
 }
 
@@ -179,6 +187,7 @@ fn format_now(now: OffsetDateTime) -> String {
 
     // format
     let now = now.to_offset(offset);
+
     now.format(&FORMAT).unwrap_or(now.to_string())
 }
 
@@ -186,6 +195,7 @@ fn format_now(now: OffsetDateTime) -> String {
 #[doc(hidden)]
 fn print_info() {
     let version = Version::default();
+
     if let Ok(exe) = std::env::current_exe() {
         let exe = PATH_COLOR.paint(exe.to_string_lossy());
         println!("{version} [{exe}]");
@@ -223,6 +233,7 @@ fn setup(basedir: &Path, args: &Args, config: Rc<InstallationConfig>) {
     if !config.enabled {
         let not = ATTENTION_COLOR.paint("NOT");
         println!("{not} processing installation at {path} \u{2192} disabled");
+
         return;
     }
 
@@ -230,6 +241,7 @@ fn setup(basedir: &Path, args: &Args, config: Rc<InstallationConfig>) {
     let Ok(vendor) = Vendor::try_from(vendor) else {
         let not = ATTENTION_COLOR.paint("NOT");
         println!("{not} processing installation at {path} \u{2192} unsupported vendor '{vendor}'");
+
         return;
     };
     trace!(?vendor);

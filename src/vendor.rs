@@ -2,6 +2,8 @@
 //!
 //! This module contains the vendor.
 
+use std::fmt::{Display, Formatter, Result as FmtResult};
+
 // The id for Azul as vendor.
 #[cfg(feature = "azul")]
 #[doc(hidden)]
@@ -25,11 +27,12 @@ const ECLIPSE_NAME: &str = "Eclipse";
 /// Enumeration of supported vendors.
 #[derive(Debug)]
 pub(crate) enum Vendor {
-    #[cfg(feature = "azul")]
     /// Azul
+    #[cfg(feature = "azul")]
     Azul,
-    #[cfg(feature = "eclipse")]
+
     /// Eclipse
+    #[cfg(feature = "eclipse")]
     Eclipse,
 }
 
@@ -59,8 +62,9 @@ impl Vendor {
     }
 }
 
-impl std::fmt::Display for Vendor {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for Vendor {
+    /// Formats this value for display.
+    fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         write!(f, "{}", self.name())
     }
 }
@@ -68,8 +72,10 @@ impl std::fmt::Display for Vendor {
 impl TryFrom<&str> for Vendor {
     type Error = &'static str;
 
+    /// Parses a supported vendor identifier.
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         let value = value.trim().to_lowercase();
+
         match value.as_str() {
             #[cfg(feature = "azul")]
             AZUL_ID => Ok(Self::Azul),

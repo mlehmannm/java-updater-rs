@@ -5,11 +5,11 @@
 use digest_io::IoWrapper;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Result, Write};
+use std::io::{self, Result as IoResult, Write};
 use std::path::Path;
 
 // Calculates the checksum (SHA256) for the given file.
-pub(crate) fn checksum(path: &Path) -> Result<String> {
+pub(crate) fn checksum(path: &Path) -> IoResult<String> {
     let mut dest_file = File::open(path)?;
     let mut hasher = IoWrapper(Sha256::new());
     io::copy(&mut dest_file, &mut hasher)?;
@@ -21,7 +21,10 @@ pub(crate) fn checksum(path: &Path) -> Result<String> {
 
 /// The struct to create the checksum (SHA256) "on the fly".
 pub(crate) struct ChecksumWrite<W> {
+    /// Digest state updated with each successful write.
     hasher: IoWrapper<Sha256>,
+
+    /// Destination receiving the bytes included in the digest.
     write: W,
 }
 
@@ -35,7 +38,7 @@ impl<W: Write> ChecksumWrite<W> {
     }
 
     /// Returns the checksum and consume the `ChecksumWrite`.
-    pub(crate) fn checksum(mut self) -> Result<String> {
+    pub(crate) fn checksum(mut self) -> IoResult<String> {
         self.flush()?;
         let hash = self.hasher.0.finalize();
         let checksum = base16ct::lower::encode_string(&hash);
@@ -45,14 +48,16 @@ impl<W: Write> ChecksumWrite<W> {
 }
 
 impl<W: Write> Write for ChecksumWrite<W> {
-    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+    /// Writes bytes and hashes only the bytes accepted by the destination.
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
         let n = self.write.write(buf)?;
         self.hasher.write_all(&buf[..n])?;
 
         Ok(n)
     }
 
-    fn flush(&mut self) -> Result<()> {
+    /// Flushes both the destination and the digest writer.
+    fn flush(&mut self) -> IoResult<()> {
         let x = self.write.flush();
         let y = self.hasher.flush();
 

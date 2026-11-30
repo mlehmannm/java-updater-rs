@@ -1,6 +1,9 @@
 //! Per-user notification identity for the portable Windows executable.
 
+use anyhow::Result as AnyResult;
 use anyhow::{Context, anyhow};
+use notify_rust::Notification;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -12,16 +15,19 @@ const ICON: &[u8] = include_bytes!("../../res/exe.ico");
 // before any thread sends a notification. A failed attempt is retried next run.
 static REGISTRATION: OnceLock<Result<(), String>> = OnceLock::new();
 
-pub(super) fn prepare_notification(notification: &mut notify_rust::Notification) -> anyhow::Result<()> {
+/// Registers the portable application identity before notification delivery.
+pub(super) fn prepare_notification(notification: &mut Notification) -> AnyResult<()> {
     REGISTRATION
         .get_or_init(|| register_identity().map_err(|error| format!("{error:#}")))
         .as_ref()
         .map_err(|error| anyhow!("failed to register Windows notification identity: {error}"))?;
     notification.app_id(APP_ID);
+
     Ok(())
 }
 
-fn register_identity() -> anyhow::Result<()> {
+/// Registers the application name and icon for the current Windows user.
+fn register_identity() -> AnyResult<()> {
     let local_app_data = std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?;
     let directory = PathBuf::from(local_app_data).join("JavaUpdater");
     anyhow::ensure!(directory.is_absolute(), "LOCALAPPDATA must be an absolute path");
@@ -31,42 +37,50 @@ fn register_identity() -> anyhow::Result<()> {
         .context("failed to create per-user application identity")?;
     key.set_string("DisplayName", DISPLAY_NAME)?;
     key.set_string("IconBackgroundColor", "0")?;
+
     // Preserve non-ASCII Windows profile paths without lossy conversion.
     key.set_hstring("IconUri", &icon.as_path().into())?;
+
     Ok(())
 }
 
-fn ensure_icon(directory: &Path) -> anyhow::Result<PathBuf> {
-    std::fs::create_dir_all(directory).context("failed to create notification icon directory")?;
+/// Creates or repairs the embedded notification icon on disk.
+fn ensure_icon(directory: &Path) -> AnyResult<PathBuf> {
+    fs::create_dir_all(directory).context("failed to create notification icon directory")?;
     let icon = directory.join("notification-icon.ico");
-    if std::fs::read(&icon).is_ok_and(|bytes| bytes == ICON) {
+    if fs::read(&icon).is_ok_and(|bytes| bytes == ICON) {
         return Ok(icon);
     }
 
     // Publish a complete file so parallel updater processes cannot see a
     // partially written icon. Each process has its own temporary filename.
     let temporary = directory.join(format!("notification-icon-{}.tmp", std::process::id()));
-    std::fs::write(&temporary, ICON).context("failed to write embedded notification icon")?;
-    if let Err(error) = std::fs::rename(&temporary, &icon) {
-        let _ = std::fs::remove_file(&temporary);
+    fs::write(&temporary, ICON).context("failed to write embedded notification icon")?;
+    if let Err(error) = fs::rename(&temporary, &icon) {
+        let _ = fs::remove_file(&temporary);
+
         return Err(error).context("failed to publish notification icon");
     }
+
     Ok(icon)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use tempfile::tempdir;
 
+    /// Creates the embedded icon, reuses matching content, and repairs damaged content.
     #[test]
     fn embedded_icon_is_created_reused_and_repaired() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = tempdir().unwrap();
         let directory = temporary.path().join("profile with spaces").join("JavaUpdater");
         let icon = ensure_icon(&directory).unwrap();
-        assert_eq!(std::fs::read(&icon).unwrap(), ICON);
+        assert_eq!(fs::read(&icon).unwrap(), ICON);
         assert_eq!(ensure_icon(&directory).unwrap(), icon);
-        std::fs::write(&icon, b"incomplete icon").unwrap();
+        fs::write(&icon, b"incomplete icon").unwrap();
         assert_eq!(ensure_icon(&directory).unwrap(), icon);
-        assert_eq!(std::fs::read(&icon).unwrap(), ICON);
+        assert_eq!(fs::read(&icon).unwrap(), ICON);
     }
 }

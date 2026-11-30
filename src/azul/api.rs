@@ -1,22 +1,32 @@
-use super::*;
+use super::{API_URL, ARCHIVE_TYPE};
+use anyhow::Result as AnyResult;
 use anyhow::anyhow;
 use reqwest::Url;
+use reqwest::blocking::Client;
 use semver::Version;
 use serde::Deserialize;
+use serde_json::{Deserializer as JsonDeserializer, Value as JsonValue};
 use std::env;
 use tracing::trace;
 
 /// The request to retrieve the metadata.
 pub(super) struct MetadataRequest {
+    /// Target CPU architecture requested from the vendor.
     pub(super) arch: String,
+
+    /// Target operating system requested from the vendor.
     pub(super) os: String,
+
+    /// Requested Java package kind, such as JDK or JRE.
     pub(super) package_type: String,
+
+    /// Java version requested or returned by the vendor.
     pub(super) version: String,
 }
 
 impl MetadataRequest {
     // Query the Metadata API for all relevant data.
-    pub(super) fn query(&self) -> anyhow::Result<MetadataResponse> {
+    pub(super) fn query(&self) -> AnyResult<MetadataResponse> {
         let (version, url, uuid) = self.query_packages()?;
         let checksum = Self::query_packages_uuid(&uuid)?;
 
@@ -24,17 +34,17 @@ impl MetadataRequest {
     }
 
     // Query the Metadata API for the package that fulfills the parameter.
-    fn query_packages(&self) -> anyhow::Result<(Version, String, String)> {
+    fn query_packages(&self) -> AnyResult<(Version, String, String)> {
         let url = self.packages_query_url()?;
         trace!(url = url.as_str());
-        let client = reqwest::blocking::Client::new();
+        let client = Client::new();
         let response = client
             .get(url) //
             .header(reqwest::header::ACCEPT, "application/json") //
             .send()?;
         let bytes = response.bytes()?;
-        let mut de = serde_json::Deserializer::from_slice(&bytes);
-        let response: serde_json::Value = Deserialize::deserialize(&mut de)?;
+        let mut de = JsonDeserializer::from_slice(&bytes);
+        let response: JsonValue = Deserialize::deserialize(&mut de)?;
         trace!("packages response = {response:#?}");
 
         // check structure of response
@@ -83,7 +93,7 @@ impl MetadataRequest {
     }
 
     // Build the query URL to search for packages.
-    fn packages_query_url(&self) -> anyhow::Result<Url> {
+    fn packages_query_url(&self) -> AnyResult<Url> {
         let mut url = Url::parse(API_URL)?;
         url.query_pairs_mut()
             .append_pair("arch", &self.arch())
@@ -99,16 +109,17 @@ impl MetadataRequest {
     }
 
     // Query the Metadata API for details for the package.
-    fn query_packages_uuid(uuid: &str) -> anyhow::Result<String> {
+    fn query_packages_uuid(uuid: &str) -> AnyResult<String> {
         let url = Self::packages_uuid_query_url(uuid)?;
-        let client = reqwest::blocking::Client::new();
+        let client = Client::new();
         let response = client
             .get(url) //
             .header(reqwest::header::ACCEPT, "application/json") //
             .send()?;
         let bytes = response.bytes()?;
-        let mut de = serde_json::Deserializer::from_slice(&bytes);
-        let response: serde_json::Value = Deserialize::deserialize(&mut de)?;
+        let mut de = JsonDeserializer::from_slice(&bytes);
+        let response: JsonValue = Deserialize::deserialize(&mut de)?;
+
         // checksum
         let Some(checksum) = response["sha256_hash"].as_str() else {
             return Err(anyhow!("field 'sha256_hash' not present in response"));
@@ -118,7 +129,7 @@ impl MetadataRequest {
     }
 
     // Build the query URL to get the package details.
-    fn packages_uuid_query_url(uuid: &str) -> anyhow::Result<Url> {
+    fn packages_uuid_query_url(uuid: &str) -> AnyResult<Url> {
         let url = Url::parse(API_URL)?;
         let url = url.join(uuid)?;
 
@@ -141,6 +152,7 @@ impl MetadataRequest {
     // Returns the requested operating system for the package.
     fn os(&self) -> String {
         let os = self.os.trim();
+
         if os.is_empty() { env::consts::OS.to_lowercase() } else { os.to_lowercase() }
     }
 
@@ -152,6 +164,7 @@ impl MetadataRequest {
         }
 
         let package_type = package_type.to_lowercase();
+
         match package_type.as_str() {
             "jdk" | "jre" => package_type,
             _ => "jdk".to_string(), // default to JDK
@@ -161,23 +174,30 @@ impl MetadataRequest {
     // Returns the requested (major) version for the package.
     fn version(&self) -> String {
         let version = self.version.trim();
+
         if version.is_empty() { "17".to_string() } else { version.to_lowercase() }
     }
 }
 
 /// The response to the [`MetadataRequest`].
 pub(super) struct MetadataResponse {
+    /// Expected SHA-256 digest of the package archive.
     pub(super) checksum: String,
+
+    /// Vendor download URL for the selected package.
     pub(super) url: String,
+
+    /// Java version requested or returned by the vendor.
     pub(super) version: Version,
 }
 
 #[cfg(test)]
 mod tests {
 
-    use super::*;
+    use super::MetadataRequest;
     use test_log::test;
 
+    /// Checks normalize x86 64 architecture.
     #[cfg(windows)]
     #[test]
     fn test_normalize_x86_64_architecture() {
@@ -190,6 +210,7 @@ mod tests {
         assert_eq!("x64", request.arch());
     }
 
+    /// Checks query i686 architecture.
     #[cfg(windows)]
     #[test]
     fn test_query_i686_architecture() {
@@ -200,9 +221,11 @@ mod tests {
             version: "17".to_string(),
         };
         let _result = request.query().expect("Failed to query");
+
         // TODO check response
     }
 
+    /// Checks query x64 architecture.
     #[cfg(windows)]
     #[test]
     fn test_query_x64_architecture() {
@@ -213,9 +236,11 @@ mod tests {
             version: "25".to_string(),
         };
         let _result = request.query().expect("Failed to query");
+
         // TODO check response
     }
 
+    /// Checks query aarch64 architecture.
     #[cfg(not(windows))]
     #[test]
     fn test_query_aarch64_architecture() {
@@ -226,6 +251,7 @@ mod tests {
             version: "17".to_string(), // TODO 25 will return two entries
         };
         let _result = request.query().expect("Failed to query");
+
         // TODO check response
     }
 }

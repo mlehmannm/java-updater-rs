@@ -4,7 +4,10 @@
 
 use crate::checksum::{self, ChecksumWrite};
 use crate::meta::*;
+use anyhow::Error as AnyError;
+use anyhow::Result as AnyResult;
 use anyhow::anyhow;
+use reqwest::blocking::Client;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -12,9 +15,16 @@ use tracing::{error, trace, warn};
 
 /// Struct to hold all necessary data to download and unpack a java package.
 pub(crate) struct Package {
+    /// Expected SHA-256 digest of the package archive.
     checksum: String,
+
+    /// Archive extension used for the cached download.
     ext: String,
+
+    /// Filesystem location or executable path used by this operation.
     path: PathBuf,
+
+    /// Vendor download URL for the selected package.
     url: String,
 }
 
@@ -23,21 +33,22 @@ impl Package {
     pub(crate) fn new(path: impl Into<PathBuf>, ext: impl Into<String>, url: impl Into<String>, checksum: impl Into<String>) -> Self {
         Self {
             checksum: checksum.into(),
+            ext: ext.into(),
             path: path.into(),
             url: url.into(),
-            ext: ext.into(),
         }
     }
 
     /// Provide (download annd unpack) the package.
-    pub(crate) fn provide(&self) -> anyhow::Result<()> {
+    pub(crate) fn provide(&self) -> AnyResult<()> {
         let pkg = self.download()?;
+
         self.unpack(&pkg)
     }
 
     // Download the package.
     #[tracing::instrument(level = "trace", skip(self))]
-    fn download(&self) -> anyhow::Result<PathBuf> {
+    fn download(&self) -> AnyResult<PathBuf> {
         let metadata_dir = self.path.join(METADATA_DIR);
         let mut dest = metadata_dir.join(&self.checksum);
         dest.set_extension(&self.ext);
@@ -48,7 +59,7 @@ impl Package {
         }
 
         // make request
-        let client = reqwest::blocking::Client::new();
+        let client = Client::new();
         let mut response = client
             .get(&self.url) //
             .header(reqwest::header::ACCEPT, "application/octet-stream") //
@@ -66,7 +77,7 @@ impl Package {
 
         // calculate/verify checksum
         if self.checksum.to_lowercase() != checksum_calculated {
-            return Err(anyhow::Error::msg("hashes differ"));
+            return Err(AnyError::msg("hashes differ"));
         }
 
         Ok(dest.clone())
@@ -75,7 +86,7 @@ impl Package {
     // Unpacks the package and replaces the old installation with the new installation.
     #[cfg(not(windows))]
     #[tracing::instrument(level = "trace", skip(self))]
-    fn unpack(&self, pkg: &Path) -> anyhow::Result<()> {
+    fn unpack(&self, pkg: &Path) -> AnyResult<()> {
         use flate2::read::GzDecoder;
         use tar::Archive;
 
@@ -95,7 +106,8 @@ impl Package {
             if let Err(err) = fs::rename(&lib, &lib_renamed) {
                 error!(?err, "installation is still in use");
                 println!("installation is still in use");
-                return Err(anyhow::Error::new(err));
+
+                return Err(AnyError::new(err));
             }
 
             // revert rename
@@ -197,10 +209,10 @@ impl Package {
     }
 
     // Unpacks the package and replaces the old installation with the new installation.
-    #[expect(clippy::permissions_set_readonly_false)]
     #[cfg(windows)]
+    #[expect(clippy::permissions_set_readonly_false)]
     #[tracing::instrument(level = "trace", skip(self))]
-    fn unpack(&self, pkg: &Path) -> anyhow::Result<()> {
+    fn unpack(&self, pkg: &Path) -> AnyResult<()> {
         let tmp = self.path.join(METADATA_DIR).join(&self.checksum);
 
         // remove leftovers from last run, if there are any
@@ -217,7 +229,8 @@ impl Package {
             if let Err(err) = fs::rename(&lib, &lib_renamed) {
                 error!(?err, "installation is still in use");
                 println!("installation is still in use");
-                return Err(anyhow::Error::new(err));
+
+                return Err(AnyError::new(err));
             }
 
             // revert rename
