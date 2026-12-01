@@ -21,7 +21,7 @@ path = "src/main.rs"
 default = ["azul", "eclipse", "notify"]
 azul = []
 eclipse = []
-notify = []
+notify = ["dep:notify-rust", "dep:windows-registry"]
 native-notify = ["notify", "dep:notify-rust"]
 
 [dependencies]
@@ -60,8 +60,8 @@ flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-notify-rust = "4.19"
-windows-registry = "0.101"
+notify-rust = { version = "4.19", optional = true }
+windows-registry = { version = "0.101", optional = true }
 zip = "9"
 
 [build-dependencies]

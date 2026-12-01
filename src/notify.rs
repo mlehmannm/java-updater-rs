@@ -11,6 +11,11 @@ use crate::config::{NotificationConfig, NotifyCommandConfig};
 use crate::vars::VarExpander;
 use anyhow::Context;
 use anyhow::Result as AnyResult;
+
+// Cargo features are shared across targets: notify enables this dependency for Windows,
+// while Unix keeps native notification dispatch behind native-notify.
+#[cfg(all(not(windows), not(feature = "native-notify")))]
+use notify_rust as _;
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use tracing::error;

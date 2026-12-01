@@ -109,6 +109,10 @@ ico:
 act-release MATRIX='build:linux-64-bit':
     act -W ./.github/workflows/release.yml --matrix {{ MATRIX }} --bind --env ARTIFACT_DIR=target --env GITHUB_REF=refs/tags/nektos.act
 
+# run the CI workflow locally with wrkflw
+wrkflw-ci *ARGS='':
+    wrkflw run ./.github/workflows/ci.yml {{ ARGS }}
+
 # update all dependencies without crossing compatibility boundaries
 [env('RUST_LOG', 'warn')]
 update-deps:
