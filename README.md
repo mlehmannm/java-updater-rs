@@ -25,6 +25,24 @@ Java Updater variables can be referenced as `${NAME}`.
 
 Operating system environment variables can be referenced as `${env.NAME}`.
 
+### Installation targets
+
+Use a dedicated directory for each Java installation. The updater accepts
+missing or empty targets and existing targets with valid Java Updater metadata.
+Enabled entries must use distinct, non-nested targets. Run the updater with an
+account that controls the target directories and their parents.
+
+The updater stages a verified archive beside the target, under
+`.java-updater-work/<target-name>`. The current tree is available for recovery
+until the staged tree and its metadata are in place. The configured path can
+briefly be unavailable during the switch. An interrupted switch is recovered
+on the next normal run. Keep the workspace if a failed update reports that
+the previous installation could not be restored.
+
+An enabled installation that fails causes a nonzero process exit code. The
+updater finishes the other prepared installations before exiting.
+See the [installation replacement decision](docs/adr/0001-recoverable-installation-replacement.md).
+
 ## Scheduling (Linux)
 
 _TBW_: cron/systemd
@@ -48,7 +66,7 @@ installation and hook index. Explicit `kind` will become mandatory in a future
 release.
 
 External commands are available with the default `notify` feature. On Windows,
-this feature also includes native desktop notifications using `notify-rust`, so
+this feature also includes native desktop notifications using WinRT, so
 `cargo build --release` supports both backends out of the box. On other platforms,
 native notifications require the opt-in `native-notify` feature:
 
@@ -72,9 +90,7 @@ Command entries require `path` and accept optional `args` and `directory`.
 Fields from the other backend are rejected. Selecting `native` without compiled
 support is a configuration error. On Windows, build with
 `--no-default-features --features azul,eclipse` to omit notification support.
-Windows notification libraries remain target dependencies, but notification code
-is excluded. Native notifications are sent only for configured `kind: native`
-hooks.
+Native notifications are sent only for configured `kind: native` hooks.
 
 See `tests/java-updater-linux.yml` and `tests/java-updater-windows.yml` for external
 commands, and `tests/java-updater-native.yml` for a runnable native notification example. YAML

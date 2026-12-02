@@ -1,3 +1,4 @@
+mod archive;
 mod args;
 #[cfg(feature = "azul")]
 mod azul;
@@ -5,10 +6,12 @@ mod checksum;
 mod config;
 #[cfg(feature = "eclipse")]
 mod eclipse;
+mod installation;
 mod meta;
 #[cfg(feature = "notify")]
 mod notify;
 mod package;
+mod target;
 mod terminal;
 mod vars;
 mod vendor;
@@ -19,16 +22,18 @@ compile_error!("At least one vendor must be set.");
 
 use crate::args::*;
 use crate::config::*;
+use crate::installation::Installation;
 use crate::terminal::*;
 use crate::vendor::*;
 use crate::version::*;
 use anyhow::Result as AnyResult;
+use anyhow::{Context, bail, ensure};
 use clap::Parser;
 use std::num::NonZeroUsize;
 use std::path::{self, Path, PathBuf};
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::thread::available_parallelism;
 use std::time::{Duration, Instant};
 use threadpool::ThreadPool;
@@ -94,55 +99,56 @@ fn internal_main() -> AnyResult<()> {
     let config = Config::load_from_file(&config_path)?;
     debug!(?config);
 
-    // derive base directory from config file.
-    let Some(basedir) = config_path.parent() else {
-        let message = "Failed to determine base directory!";
-        println!("{}", ATTENTION_COLOR.paint(message));
-
-        return Ok(());
-    };
+    let basedir = config_path.parent().context("could not determine the configuration directory")?;
     debug!(basedir = %basedir.display());
 
-    // start processing installations
-    let thread_pool = ThreadPool::new(num_threads(args.threads));
-    let args = Arc::new(args);
-    let num_installations = config.installations.len();
+    let (installations, invalid) = prepare_installations(basedir, config.installations)?;
+    let dry_run = args.dry_run;
+    let failed = run_installations(installations, num_threads(args.threads), move |installation| installation.setup(dry_run));
 
-    // initial progress
+    // Print statistics even if individual installations failed.
+    println!("Total time: {}", format_elapsed(start.elapsed()));
+    let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
+    println!("Finished at: {}", format_now(now));
+    ensure!(failed + invalid == 0, "{} installation(s) failed", failed + invalid);
+
+    Ok(())
+}
+
+/// Runs every prepared installation and counts errors or missing worker results.
+fn run_installations(installations: Vec<Installation>, threads: usize, process: impl Fn(Installation) -> AnyResult<()> + Send + Sync + 'static) -> usize {
+    let num_installations = installations.len();
+    let thread_pool = ThreadPool::new(threads);
+    let process = Arc::new(process);
+    let (results, received) = mpsc::channel();
     set_window_title(&format!("0/{num_installations} installs"));
     set_windows_progress(Some(0));
 
     let processed = Arc::new(AtomicUsize::new(0));
-    for installation in config.installations {
-        let basedir = basedir.to_path_buf();
-        let args = args.clone();
+    for installation in installations {
+        let process = process.clone();
         let processed = processed.clone();
+        let results = results.clone();
         thread_pool.execute(move || {
-            // setup installation
-            setup(&basedir, &args, Rc::new(installation));
-
-            // update window title
+            let _ = results.send(process(installation));
             let i = processed.fetch_add(1, Ordering::Relaxed) + 1;
-            let window_title = format!("{i}/{num_installations} installs");
-            set_window_title(&window_title);
-
-            // update window progress
-            let progress: usize = i * 100 / num_installations;
-            set_windows_progress(Some(progress));
+            set_window_title(&format!("{i}/{num_installations} installs"));
+            set_windows_progress(Some(i * 100 / num_installations));
         });
     }
+    drop(results);
     thread_pool.join();
-
-    // reset window progress
     set_windows_progress(None);
 
-    // print some statistics
-    let elapsed = start.elapsed();
-    println!("Total time: {}", format_elapsed(elapsed));
-    let now = OffsetDateTime::now_local()?;
-    println!("Finished at: {}", format_now(now));
+    let mut failures = num_installations;
+    for outcome in received {
+        match outcome {
+            Ok(()) => failures -= 1,
+            Err(error) => eprintln!("{error:#}"),
+        }
+    }
 
-    Ok(())
+    failures
 }
 
 // Factor to compute the threads.
@@ -166,12 +172,26 @@ fn num_threads(threads: Option<usize>) -> usize {
 // Formats the elapsed time as a human-readable string.
 #[doc(hidden)]
 fn format_elapsed(elapsed: Duration) -> String {
-    // null out everything below seconds
-    let elapsed = Duration::from_secs(elapsed.as_secs());
+    let mut seconds = elapsed.as_secs();
+    let mut parts = Vec::new();
+    // Keep the existing elapsed-time format after removing the unmaintained formatter.
+    for (unit, singular, plural) in [
+        (31_557_600, "year", "years"),
+        (2_630_016, "month", "months"),
+        (86_400, "day", "days"),
+        (3_600, "h", "h"),
+        (60, "m", "m"),
+        (1, "s", "s"),
+    ] {
+        let amount = seconds / unit;
+        if amount > 0 {
+            let suffix = if amount == 1 { singular } else { plural };
+            parts.push(format!("{amount}{suffix}"));
+        }
+        seconds %= unit;
+    }
 
-    // format the remaining duration
-
-    humantime::format_duration(elapsed).to_string()
+    if parts.is_empty() { "0s".to_owned() } else { parts.join(" ") }
 }
 
 // Formats the given date and time as a string.
@@ -224,32 +244,100 @@ fn init_tracing(args: &Args) {
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 }
 
-// Set up installation.
-fn setup(basedir: &Path, args: &Args, config: Rc<InstallationConfig>) {
-    let path = basedir.join(InstallationConfig::expand_directory(&config));
-    let path = path::absolute(&path).unwrap_or(path);
-    let path = PATH_COLOR.paint(path.to_string_lossy());
+/// Prepares enabled entries and rejects overlapping targets before starting workers.
+fn prepare_installations(basedir: &Path, configs: Vec<InstallationConfig>) -> AnyResult<(Vec<Installation>, usize)> {
+    let mut installations: Vec<Installation> = Vec::new();
+    let mut invalid = 0;
+    for config in configs {
+        if !config.enabled {
+            let not = ATTENTION_COLOR.paint("NOT");
+            let directory = PATH_COLOR.paint(&config.directory);
+            println!("{not} processing installation at {directory} → disabled");
+            continue;
+        }
 
-    if !config.enabled {
-        let not = ATTENTION_COLOR.paint("NOT");
-        println!("{not} processing installation at {path} \u{2192} disabled");
-
-        return;
+        let directory = config.directory.clone();
+        match prepare_installation(basedir, config) {
+            Ok(installation) => {
+                if let Some(other) = installations
+                    .iter()
+                    .find(|other| target::paths_overlap(&installation.resolved, &other.resolved))
+                {
+                    bail!("installation targets overlap: {} and {}", installation.path.display(), other.path.display());
+                }
+                installations.push(installation);
+            }
+            Err(error) => {
+                invalid += 1;
+                eprintln!("failed to prepare installation at {directory}: {error:#}");
+            }
+        }
     }
 
-    let vendor = config.vendor.as_str();
-    let Ok(vendor) = Vendor::try_from(vendor) else {
-        let not = ATTENTION_COLOR.paint("NOT");
-        println!("{not} processing installation at {path} \u{2192} unsupported vendor '{vendor}'");
+    Ok((installations, invalid))
+}
 
-        return;
-    };
-    trace!(?vendor);
+/// Resolves an enabled installation without modifying the filesystem.
+fn prepare_installation(basedir: &Path, config: InstallationConfig) -> AnyResult<Installation> {
+    let vendor = Vendor::try_from(config.vendor.as_str()).map_err(|error| anyhow::anyhow!("{error} '{}'", config.vendor))?;
+    let directory = config.expand_directory()?;
+    ensure!(!directory.trim().is_empty(), "installation directory must not be empty");
+    let path = path::absolute(basedir.join(directory))?;
+    let resolved = target::resolve(&path)?;
 
-    match vendor {
-        #[cfg(feature = "azul")]
-        Vendor::Azul => azul::setup(basedir, args, config),
-        #[cfg(feature = "eclipse")]
-        Vendor::Eclipse => eclipse::setup(basedir, args, config),
+    Ok(Installation {
+        config,
+        path,
+        resolved,
+        vendor,
+    })
+}
+
+#[cfg(all(test, any(feature = "azul", feature = "eclipse")))]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// Supplies a configured target without depending on which vendor was compiled.
+    fn config(directory: &str) -> InstallationConfig {
+        let vendor = if cfg!(feature = "azul") { "azul" } else { "eclipse" };
+        InstallationConfig {
+            directory: directory.to_owned(),
+            enabled: true,
+            vendor: vendor.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    /// Finishes unrelated work when an installation fails and reports the failed count.
+    #[test]
+    fn worker_failures_survive_the_batch() {
+        let directory = tempdir().unwrap();
+        let (installations, invalid) = prepare_installations(directory.path(), vec![config("fails"), config("succeeds")]).unwrap();
+        assert_eq!(invalid, 0);
+        let (completed, results) = mpsc::channel();
+        let failed = run_installations(installations, 1, move |installation| {
+            if installation.config.directory == "fails" {
+                bail!("vendor request failed");
+            }
+            completed.send(installation.config.directory)?;
+
+            Ok(())
+        });
+
+        assert_eq!(failed, 1);
+        assert_eq!(results.try_recv().unwrap(), "succeeds");
+    }
+
+    /// Rejects overlapping targets before starting any installation.
+    #[test]
+    fn overlapping_targets_are_rejected() {
+        let directory = tempdir().unwrap();
+        let same_target = if cfg!(windows) { "JAVA" } else { "java" };
+        for second in [same_target, "java/nested"] {
+            let result = prepare_installations(directory.path(), vec![config("java"), config(second)]);
+            assert!(matches!(result, Err(error) if error.to_string().contains("installation targets overlap")));
+        }
+        assert_eq!(directory.path().read_dir().unwrap().count(), 0);
     }
 }

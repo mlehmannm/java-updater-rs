@@ -2,8 +2,8 @@ name: CI
 
 on:
   schedule:
-    # Run once a month to catch regular updates to the toolchains.
     - cron: '0 0 1 * *'
+  workflow_dispatch:
   pull_request:
     paths-ignore:
       - '**.md'
@@ -15,64 +15,92 @@ on:
     paths-ignore:
       - '**.md'
 
+permissions:
+  contents: read
+
 env:
-  # Disable incremental compilation.
-  #
-  # Incremental compilation is useful as part of an edit-build-test-edit cycle,
-  # as it lets the compiler avoid recompiling code that hasn't changed. However,
-  # on CI, we're not making small edits; we're almost always building the entire
-  # project from scratch. Thus, incremental compilation on CI actually
-  # introduces *additional* overhead to support making future builds
-  # faster...but no future builds will ever occur in any given CI environment.
-  #
-  # See https://matklad.github.io/2021/09/04/fast-rust-builds.html#ci-workflow
-  # for details.
   CARGO_INCREMENTAL: 0
-  # Allow more retries for network requests in cargo (downloading crates) and
-  # rustup (installing toolchains). This should help to reduce flaky CI failures
-  # from transient network timeouts or other issues.
   CARGO_NET_RETRY: 10
-  # Turn down debuginfo from 2 to 0 to help save disk space.
   CARGO_PROFILE_TEST_DEBUG: 0
-  # Cargo should always colorise output.
-  CARGO_TERM_COLOR: always
-  # When downloading a file, rustup will retry the download a number of times.
-  RUSTUP_MAX_RETRIES: 10
-  # Don't emit giant backtraces in the CI logs.
   RUST_BACKTRACE: short
-  # Reset to disable failure on clippy warnings.
-  RUSTFLAGS: ''
 
 jobs:
   build_and_test:
-    name: Java Updater
+    name: Java Updater (${{ matrix.os }}, ${{ matrix.toolchain }})
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        toolchain: [nightly, stable]
+        # Keep the minimum version in sync with Cargo.toml and release.yml.
+        toolchain: ['1.97.1', stable, nightly]
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-      - name: Setup Rustup
-        uses: actions-rust-lang/setup-rust-toolchain@v2
-      - name: Setup Rust Toolchain
-        run: rustup update ${{ matrix.toolchain }} && rustup default ${{ matrix.toolchain }}
-      - name: Build (no default features)
-        id: minimal
-        run: cargo build --no-default-features --locked --verbose
-        continue-on-error: true
-      - name: Check that minimal build failed
-        if: ${{ (failure() || success()) && steps.minimal.outcome == 'success' }}
-        run: exit 1
-      - name: Build (with default features)
-        run: cargo build --locked --verbose
-      - name: Build (without notifications)
-        run: cargo build --no-default-features --features azul,eclipse --locked --verbose
-      - name: Test
-        run: cargo test --locked --verbose
-      - name: Test (all features)
-        run: cargo test --all-features --all-targets --locked --verbose
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+      - name: Check that a vendor is required
+        shell: bash
+        run: |
+          if cargo check --locked --no-default-features > no-features.log 2>&1; then
+            echo "Build unexpectedly succeeded without a vendor."
+            exit 1
+          fi
+          cat no-features.log
+          grep -Fq 'At least one vendor must be set.' no-features.log
+      - name: Build with default features
+        run: cargo build --locked
+      - name: Build without notifications
+        run: cargo build --locked --no-default-features --features azul,eclipse
+      - name: Check single-vendor builds
+        shell: bash
+        run: |
+          cargo check --locked --no-default-features --features azul
+          cargo check --locked --no-default-features --features eclipse
+      - name: Test with default features
+        run: cargo test --locked
+      - name: Test all features
+        run: cargo test --locked --all-features --all-targets
+      - name: Run formatting and Clippy checks
+        if: matrix.toolchain == 'stable'
+        shell: bash
+        run: |
+          rustup component add clippy rustfmt
+          cargo fmt --all --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
 
-permissions:
-  contents: read
+  audit:
+    name: RustSec dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Audit locked dependencies
+        run: cargo audit --deny unmaintained
+
+  vendor_smoke_tests:
+    name: Live vendor APIs (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Run vendor smoke tests
+        run: cargo +stable test --locked --all-features test_query_ -- --ignored

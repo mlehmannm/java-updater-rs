@@ -1,11 +1,12 @@
 use super::{API_URL, ARCHIVE_TYPE};
+use crate::package::Package;
 use anyhow::Result as AnyResult;
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use reqwest::Url;
 use reqwest::blocking::Client;
+use reqwest::header::ACCEPT;
 use semver::Version;
-use serde::Deserialize;
-use serde_json::{Deserializer as JsonDeserializer, Value as JsonValue};
+use serde_json::Value as JsonValue;
 use std::env;
 use tracing::trace;
 
@@ -26,38 +27,31 @@ pub(super) struct MetadataRequest {
 
 impl MetadataRequest {
     // Query the Metadata API for all relevant data.
-    pub(super) fn query(&self) -> AnyResult<MetadataResponse> {
-        let (version, url, uuid) = self.query_packages()?;
-        let checksum = Self::query_packages_uuid(&uuid)?;
-
-        Ok(MetadataResponse { checksum, url, version })
-    }
-
-    // Query the Metadata API for the package that fulfills the parameter.
-    fn query_packages(&self) -> AnyResult<(Version, String, String)> {
+    pub(super) fn query(&self, client: &Client) -> AnyResult<Package> {
         let url = self.packages_query_url()?;
         trace!(url = url.as_str());
-        let client = Client::new();
-        let response = client
-            .get(url) //
-            .header(reqwest::header::ACCEPT, "application/json") //
-            .send()?;
-        let bytes = response.bytes()?;
-        let mut de = JsonDeserializer::from_slice(&bytes);
-        let response: JsonValue = Deserialize::deserialize(&mut de)?;
-        trace!("packages response = {response:#?}");
+        let response = client.get(url).header(ACCEPT, "application/json").send()?.error_for_status()?;
+        let response: JsonValue = serde_json::from_slice(&response.bytes()?)?;
+        let (version, url, uuid) = self.parse_packages(&response)?;
+        let checksum = Self::query_packages_uuid(client, uuid)?;
 
+        Package::new(&checksum, url, version)
+    }
+
+    /// Selects and validates the package from an Azul catalog response.
+    fn parse_packages<'a>(&self, response: &'a JsonValue) -> AnyResult<(Version, &'a str, &'a str)> {
         // check structure of response
 
         let Some(response) = response.as_array() else {
             return Err(anyhow!("response has not the expected structure"));
         };
         let arch = self.arch();
+        let suffix = format!("_{arch}.{ARCHIVE_TYPE}");
         let response = response
             .iter()
             .find(|r| {
                 let name = r["name"].as_str().unwrap_or_default();
-                name.contains(&format!("{arch}.{ARCHIVE_TYPE}"))
+                name.ends_with(&suffix)
             })
             .ok_or_else(|| anyhow!("no package found for architecture {arch}"))?;
 
@@ -72,13 +66,13 @@ impl MetadataRequest {
         let Some(version) = response["java_version"].as_array() else {
             return Err(anyhow!("field 'java_version' not present in response"));
         };
-        let Some(major) = version[0].as_u64() else {
+        let Some(major) = version.first().and_then(JsonValue::as_u64) else {
             return Err(anyhow!("major part not present in 'java_version'"));
         };
-        let Some(minor) = version[1].as_u64() else {
+        let Some(minor) = version.get(1).and_then(JsonValue::as_u64) else {
             return Err(anyhow!("minor part not present in 'java_version'"));
         };
-        let Some(patch) = version[2].as_u64() else {
+        let Some(patch) = version.get(2).and_then(JsonValue::as_u64) else {
             return Err(anyhow!("patch part not present in 'java_version'"));
         };
         let version = Version::new(major, minor, patch);
@@ -89,7 +83,7 @@ impl MetadataRequest {
             return Err(anyhow!("field 'package_uuid' not present in response"));
         };
 
-        Ok((version, url.to_string(), uuid.to_string()))
+        Ok((version, url, uuid))
     }
 
     // Build the query URL to search for packages.
@@ -109,16 +103,10 @@ impl MetadataRequest {
     }
 
     // Query the Metadata API for details for the package.
-    fn query_packages_uuid(uuid: &str) -> AnyResult<String> {
+    fn query_packages_uuid(client: &Client, uuid: &str) -> AnyResult<String> {
         let url = Self::packages_uuid_query_url(uuid)?;
-        let client = Client::new();
-        let response = client
-            .get(url) //
-            .header(reqwest::header::ACCEPT, "application/json") //
-            .send()?;
-        let bytes = response.bytes()?;
-        let mut de = JsonDeserializer::from_slice(&bytes);
-        let response: JsonValue = Deserialize::deserialize(&mut de)?;
+        let response = client.get(url).header(ACCEPT, "application/json").send()?.error_for_status()?;
+        let response: JsonValue = serde_json::from_slice(&response.bytes()?)?;
 
         // checksum
         let Some(checksum) = response["sha256_hash"].as_str() else {
@@ -130,6 +118,10 @@ impl MetadataRequest {
 
     // Build the query URL to get the package details.
     fn packages_uuid_query_url(uuid: &str) -> AnyResult<Url> {
+        ensure!(
+            uuid.len() == 36 && uuid.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-'),
+            "invalid Azul package UUID"
+        );
         let url = Url::parse(API_URL)?;
         let url = url.join(uuid)?;
 
@@ -179,23 +171,36 @@ impl MetadataRequest {
     }
 }
 
-/// The response to the [`MetadataRequest`].
-pub(super) struct MetadataResponse {
-    /// Expected SHA-256 digest of the package archive.
-    pub(super) checksum: String,
-
-    /// Vendor download URL for the selected package.
-    pub(super) url: String,
-
-    /// Java version requested or returned by the vendor.
-    pub(super) version: Version,
-}
-
 #[cfg(test)]
 mod tests {
 
-    use super::MetadataRequest;
+    use super::{ARCHIVE_TYPE, MetadataRequest};
+    use crate::package;
+    use semver::Version;
+    use serde_json::json;
     use test_log::test;
+
+    /// Selects the configured architecture and reports a truncated version as an error.
+    #[test]
+    fn parse_packages_for_requested_architecture() {
+        let request = MetadataRequest {
+            arch: "x64".to_owned(),
+            os: String::new(),
+            package_type: String::new(),
+            version: "21".to_owned(),
+        };
+        let mut catalog = json!([
+            { "name": format!("zulu_linux_aarch64.{ARCHIVE_TYPE}") },
+            { "name": format!("zulu_linux_x64.{ARCHIVE_TYPE}"), "java_version": [21, 0, 5], "download_url": "https://cdn.azul.com/zulu", "package_uuid": "63b80496-7ea0-4b56-9cf6-322597138ea4" }
+        ]);
+        assert_eq!(
+            request.parse_packages(&catalog).unwrap(),
+            (Version::new(21, 0, 5), "https://cdn.azul.com/zulu", "63b80496-7ea0-4b56-9cf6-322597138ea4")
+        );
+
+        catalog[1]["java_version"] = json!([21]);
+        assert!(request.parse_packages(&catalog).unwrap_err().to_string().contains("minor part"));
+    }
 
     /// Checks normalize x86 64 architecture.
     #[cfg(windows)]
@@ -213,6 +218,7 @@ mod tests {
     /// Checks query i686 architecture.
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires the live Azul API"]
     fn test_query_i686_architecture() {
         let request = MetadataRequest {
             arch: "i686".to_string(),
@@ -220,14 +226,13 @@ mod tests {
             package_type: "jdk".to_string(),
             version: "17".to_string(),
         };
-        let _result = request.query().expect("Failed to query");
-
-        // TODO check response
+        assert_eq!(request.query(&package::client().unwrap()).unwrap().version.major, 17);
     }
 
     /// Checks query x64 architecture.
     #[cfg(windows)]
     #[test]
+    #[ignore = "requires the live Azul API"]
     fn test_query_x64_architecture() {
         let request = MetadataRequest {
             arch: "x64".to_string(),
@@ -235,14 +240,13 @@ mod tests {
             package_type: "jdk".to_string(),
             version: "25".to_string(),
         };
-        let _result = request.query().expect("Failed to query");
-
-        // TODO check response
+        assert_eq!(request.query(&package::client().unwrap()).unwrap().version.major, 25);
     }
 
     /// Checks query aarch64 architecture.
     #[cfg(not(windows))]
     #[test]
+    #[ignore = "requires the live Azul API"]
     fn test_query_aarch64_architecture() {
         let request = MetadataRequest {
             arch: "aarch64".to_string(),
@@ -250,8 +254,6 @@ mod tests {
             package_type: "jdk".to_string(),
             version: "17".to_string(), // TODO 25 will return two entries
         };
-        let _result = request.query().expect("Failed to query");
-
-        // TODO check response
+        assert_eq!(request.query(&package::client().unwrap()).unwrap().version.major, 17);
     }
 }

@@ -2,10 +2,10 @@
 
 use anyhow::Result as AnyResult;
 use anyhow::{Context, anyhow};
-use notify_rust::Notification;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use tauri_winrt_notification::{Duration, Toast};
 
 const APP_ID: &str = "mlehmannm.JavaUpdater";
 const DISPLAY_NAME: &str = "Java Updater";
@@ -15,13 +15,20 @@ const ICON: &[u8] = include_bytes!("../../res/exe.ico");
 // before any thread sends a notification. A failed attempt is retried next run.
 static REGISTRATION: OnceLock<Result<(), String>> = OnceLock::new();
 
-/// Registers the portable application identity before notification delivery.
-pub(super) fn prepare_notification(notification: &mut Notification) -> AnyResult<()> {
+/// Registers the portable identity and displays a Windows toast under that identity.
+pub(super) fn show_notification(summary: &str, body: &str) -> AnyResult<()> {
     REGISTRATION
         .get_or_init(|| register_identity().map_err(|error| format!("{error:#}")))
         .as_ref()
         .map_err(|error| anyhow!("failed to register Windows notification identity: {error}"))?;
-    notification.app_id(APP_ID);
+    // Use the same WinRT implementation and defaults as the previous notify-rust adapter.
+    Toast::new(APP_ID)
+        .duration(Duration::Short)
+        .sound(None)
+        .text1("")
+        .text2(body)
+        .title(summary)
+        .show()?;
 
     Ok(())
 }

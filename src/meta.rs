@@ -76,6 +76,7 @@ impl Metadata {
         let metadata_file = File::create(filename)?;
         let mut metadata_ser = YamlSerializer::new(&metadata_file);
         self.serialize(&mut metadata_ser)?;
+        metadata_file.sync_all()?;
 
         Ok(())
     }

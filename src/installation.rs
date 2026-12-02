@@ -1,187 +1,107 @@
-use super::ARCHIVE_TYPE;
-use super::api::{MetadataRequest, MetadataResponse};
-use crate::config::*;
-use crate::meta::*;
+//! Runs the shared installation lifecycle for all supported vendors.
+
+use crate::config::InstallationConfig;
+use crate::meta::Metadata;
 #[cfg(feature = "notify")]
 use crate::notify::*;
-use crate::package::*;
-use crate::terminal::*;
+use crate::package;
+use crate::target::{self, Target};
+use crate::terminal::{ATTENTION_COLOR, INFO_COLOR, PATH_COLOR};
 #[cfg(feature = "notify")]
 use crate::vars::*;
-use crate::vendor::*;
+use crate::vendor::Vendor;
 #[cfg(feature = "notify")]
 use anyhow::Error as AnyError;
-use anyhow::Result as AnyResult;
-use anyhow::anyhow;
-#[cfg(feature = "notify")]
+use anyhow::{Context, Result};
 use semver::Version;
+#[cfg(feature = "notify")]
 use std::env;
-use std::fs;
-use std::path::{self, Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(feature = "notify")]
 use std::rc::Rc;
+#[cfg(feature = "notify")]
 use tracing::{trace, warn};
 
-/// The installation contains everything to materialise a java package (JDK or JRE) to disc.
-#[derive(Debug)]
-pub(super) struct Installation {
-    /// Configuration used to perform this operation.
-    config: Rc<InstallationConfig>,
+/// A configured installation and its resolved filesystem target.
+pub(crate) struct Installation {
+    /// User settings and any notification commands.
+    pub(crate) config: InstallationConfig,
 
-    /// Whether installation changes are only simulated.
-    dry_run: bool,
+    /// Display path also passed to existing notification hooks.
+    pub(crate) path: PathBuf,
 
-    /// Target operating system requested from the vendor.
-    os: String,
+    /// Normalized path used for filesystem operations and locking.
+    pub(crate) resolved: PathBuf,
 
-    /// Filesystem location or executable path used by this operation.
-    path: PathBuf,
-
-    /// Vendor responsible for this Java installation.
-    vendor: Vendor,
+    /// Selected vendor supplying the Java archive.
+    pub(crate) vendor: Vendor,
 }
 
 impl Installation {
-    // Creates a new [Installation] out of the given [InstallationConfig].
-    pub(super) fn from_config(basedir: &Path, config: Rc<InstallationConfig>) -> Self {
-        let path = basedir.join(InstallationConfig::expand_directory(&config));
-        let path = path::absolute(&path).unwrap_or(path);
-
-        Self {
-            config,
-            dry_run: false,
-            os: env::consts::OS.to_string(), // TODO do we really need this here?
-            path,
-            vendor: Vendor::Azul,
-        }
-    }
-
-    /// Whether to perform the installation or not.
-    pub(super) fn dry_run(&mut self, dry_run: bool) -> &mut Self {
-        self.dry_run = dry_run;
-
-        self
-    }
-
-    // Set up the installation.
-    pub(super) fn setup(&self) {
-        let metadata = self.load_metadata();
+    /// Processes this installation, reporting its result and firing the configured hooks.
+    pub(crate) fn setup(&self, dry_run: bool) -> Result<()> {
         let path = PATH_COLOR.paint(self.path.to_string_lossy());
-        let old_version = metadata.as_ref().map(|metadata| metadata.version.clone()).ok();
-        let old_version_str = old_version.as_ref().map_or("n/a".to_string(), ToString::to_string);
-        let old_version_str = INFO_COLOR.paint(old_version_str);
-        println!("Processing installation at {path} [{old_version_str}]");
-
-        match self.setup_inner(metadata.ok()) {
-            Ok(Some(metadata)) => {
-                let old_version = old_version.as_ref();
-                let new_version = &metadata.version;
-                if old_version != Some(new_version) {
-                    let new_version = INFO_COLOR.paint(new_version.to_string());
-                    if self.dry_run {
-                        let not = ATTENTION_COLOR.paint("NOT");
-                        println!("dry-run: {not} processing installation at {path} [{old_version_str} \u{2192} {new_version}]");
-                    } else {
-                        println!("Processed installation at {path} [{old_version_str} \u{2192} {new_version}]");
-                        #[cfg(feature = "notify")]
-                        self.notify_on_update(old_version, &metadata.version);
-                        #[cfg(feature = "notify")]
-                        self.notify_on_success(old_version, &metadata.version);
-                    }
-                } else if self.dry_run {
-                    let not = ATTENTION_COLOR.paint("NOT");
-                    println!("dry-run: {not} processing installation at {path} [{old_version_str}]");
-                } else {
-                    println!("Processed installation at {path} [{old_version_str}]");
-                    #[cfg(feature = "notify")]
-                    self.notify_on_success(old_version, &metadata.version);
-                }
-            }
-            Ok(None) => {
-                let version = INFO_COLOR.paint("n/a");
-                if self.dry_run {
-                    let not = ATTENTION_COLOR.paint("NOT");
-                    println!("dry-run: {not} processing installation at {path} [{version}]");
-                } else {
-                    println!("Processed installation at {path} [{version}]");
-                }
-            }
-            Err(err) => {
-                let err_str = ATTENTION_COLOR.paint(format!("err = {err:?}"));
-                eprintln!("Failed to process installation at {path}!\r\n\t{err_str}");
+        let mut old_version = None;
+        let (version, updated) = match self.setup_inner(dry_run, &mut old_version) {
+            Ok(result) => result,
+            Err(error) => {
                 #[cfg(feature = "notify")]
-                self.notify_on_failure(old_version.as_ref(), &err);
+                self.notify_on_failure(old_version.as_ref(), &error);
+
+                return Err(error).with_context(|| format!("failed to process installation at {path}"));
+            }
+        };
+        let version_display = INFO_COLOR.paint(version.to_string());
+        let versions = if updated {
+            let old = INFO_COLOR.paint(old_version.as_ref().map_or_else(|| "n/a".to_owned(), ToString::to_string));
+            format!("{old} → {version_display}")
+        } else {
+            version_display.to_string()
+        };
+
+        if dry_run {
+            let not = ATTENTION_COLOR.paint("NOT");
+            println!("dry-run: {not} processing installation at {path} [{versions}]");
+        } else {
+            println!("Processed installation at {path} [{versions}]");
+            #[cfg(feature = "notify")]
+            {
+                if updated {
+                    self.notify_on_update(old_version.as_ref(), &version);
+                }
+                self.notify_on_success(old_version.as_ref(), &version);
             }
         }
+
+        Ok(())
     }
 
-    // Set up the installation internally.
-    #[tracing::instrument(level = "trace", skip(self))]
-    fn setup_inner(&self, metadata: Option<Metadata>) -> AnyResult<Option<Metadata>> {
-        let latest = self.query_latest()?;
-        let download = if let Some(ref metadata) = metadata {
-            if latest.version > metadata.version {
-                true
-            } else {
-                latest.checksum != metadata.checksum
-            }
-        } else {
-            true
-        };
+    /// Locks and recovers the target, compares versions, and applies the verified package.
+    fn setup_inner(&self, dry_run: bool, old_version: &mut Option<Version>) -> Result<(Version, bool)> {
+        let target = if dry_run { None } else { Some(Target::open(&self.resolved)?) };
+        let current = target::read_metadata(&self.resolved)?;
+        *old_version = current.as_ref().map(|metadata| metadata.version.clone());
+        let path = PATH_COLOR.paint(self.path.to_string_lossy());
+        let old = INFO_COLOR.paint(old_version.as_ref().map_or_else(|| "n/a".to_owned(), ToString::to_string));
+        println!("Processing installation at {path} [{old}]");
 
-        let metadata = if download {
-            let metadata = Metadata::new(self.vendor.id(), latest.version, &latest.checksum);
-
-            if self.dry_run {
-                return Ok(Some(metadata));
-            }
-
-            // download/unpack the package
-            let package = Package::new(&self.path, ARCHIVE_TYPE, &latest.url, &latest.checksum);
-            package.provide()?;
-
-            self.save_metadata(&metadata)?;
-            Some(metadata)
-        } else {
-            trace!(path = %self.path.display(), "no download necessary");
-            metadata
-        };
-
-        Ok(metadata)
-    }
-
-    // Load local metadata.
-    #[tracing::instrument(level = "trace", skip(self))]
-    fn load_metadata(&self) -> AnyResult<Metadata> {
-        let filename = self.path.join(METADATA_DIR).join(METADATA_FILE);
-        let metadata = Metadata::load(filename)?;
-        if self.vendor.id() != metadata.vendor {
-            return Err(anyhow!("vendors differ (expected: {}, got: {})", self.vendor.id(), metadata.vendor));
+        let client = package::client()?;
+        let latest = self.vendor.query(&self.config, &client)?;
+        if let Some(current) = current
+            && current.vendor == self.vendor.id()
+            && current.version >= latest.version
+            && current.checksum.eq_ignore_ascii_case(&latest.checksum)
+            && target::verify_java(&self.resolved).is_ok()
+        {
+            return Ok((current.version, false));
+        }
+        if let Some(target) = target {
+            let metadata = Metadata::new(self.vendor.id(), latest.version.clone(), &latest.checksum);
+            let archive = latest.download(&client, &target.workspace)?;
+            target.install(&archive, &metadata)?;
         }
 
-        Ok(metadata)
-    }
-
-    // Query latest metadata.
-    #[tracing::instrument(level = "trace", skip(self))]
-    fn query_latest(&self) -> AnyResult<MetadataResponse> {
-        let req = MetadataRequest {
-            arch: self.config.architecture.clone(),
-            os: self.os.clone(),
-            package_type: self.config.package_type.clone(),
-            version: self.config.version.clone(),
-        };
-
-        req.query()
-    }
-
-    // Saves local metadata.
-    #[tracing::instrument(level = "trace", skip(self))]
-    fn save_metadata(&self, metadata: &Metadata) -> AnyResult<()> {
-        let metadata_dir = self.path.join(METADATA_DIR);
-        fs::create_dir_all(&metadata_dir)?;
-        let filename = metadata_dir.join(METADATA_FILE);
-
-        metadata.save(filename)
+        Ok((latest.version, true))
     }
 
     // Notify in case of failure.

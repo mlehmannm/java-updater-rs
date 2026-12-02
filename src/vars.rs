@@ -13,6 +13,10 @@ use std::rc::Rc;
 #[cfg_attr(test, derive(PartialEq))]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VarError {
+    /// Variable expansion exceeded the depth or replacement size limit.
+    #[error("variable expansion exceeded its limit")]
+    ExpansionLimit,
+
     /// The specified variable is not present.
     #[error("variable '{0}' not found")]
     NotPresent(
@@ -198,26 +202,24 @@ impl VarExpander {
     where
         S: ?Sized + AsRef<str> + fmt::Debug,
     {
-        self.expand_inner(s.as_ref()).map(Cow::Owned)
-    }
+        let mut current = Cow::Borrowed(s.as_ref());
+        let mut remaining = 1_usize << 20;
+        // Nested variables can contain cycles or grow on each substitution.
+        for _ in 0..32 {
+            let expanded = shellexpand::env_with_context(&current, |name| {
+                let value = self.resolver.resolve_var(name)?;
+                remaining = remaining.checked_sub(value.len()).ok_or(VarError::ExpansionLimit)?;
 
-    // Expands all known variables in the given string.
-    fn expand_inner(&self, s: &str) -> Result<String, VarError> {
-        let expanded = shellexpand::env_with_context(s, |s| self.resolve(s)) //
-            .map_err(|err| err.cause)? //
-            .to_string();
-
-        if expanded == s {
-            return Ok(expanded);
+                Ok(Some(value))
+            })
+            .map_err(|error| error.cause)?;
+            if expanded == current {
+                return Ok(current);
+            }
+            current = Cow::Owned(expanded.into_owned());
         }
 
-        self.expand_inner(&expanded)
-    }
-
-    // Provides the context for `expand`.
-    #[doc(hidden)]
-    fn resolve(&self, v: &str) -> Result<Option<String>, VarError> {
-        self.resolver.resolve_var(v).map(Option::Some)
+        Err(VarError::ExpansionLimit)
     }
 }
 
@@ -370,6 +372,16 @@ mod tests {
     fn var_expander_known_simple_var_nested() {
         let expanded = var_expander().expand("${baz}").unwrap();
         assert_eq!(expanded, Cow::Borrowed("bar"));
+    }
+
+    /// Reports cycles between successive placeholder expansions.
+    #[test]
+    fn var_expander_rejects_cycles() {
+        let mut resolver = SimpleVarResolver::new();
+        resolver.insert("foo", "${bar}");
+        resolver.insert("bar", "${foo}");
+        let resolver: Rc<dyn VarResolver> = Rc::new(resolver);
+        assert_eq!(VarExpander::new([resolver]).expand("${foo}"), Err(VarError::ExpansionLimit));
     }
 
     /// Reports unknown variables encountered during expansion.

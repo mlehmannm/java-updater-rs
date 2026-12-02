@@ -1,340 +1,153 @@
-//! Package.
-//!
-//! This module contains the code to download and unpack a java package.
+//! Verifies and caches the Java archives advertised by vendors.
 
-use crate::checksum::{self, ChecksumWrite};
-use crate::meta::*;
-use anyhow::Error as AnyError;
-use anyhow::Result as AnyResult;
-use anyhow::anyhow;
+use crate::checksum::{self, ChecksumWrite, is_sha256};
+use crate::target::{DOWNLOAD_TEMP_PREFIX, is_link};
+use anyhow::{Context, Result, ensure};
+use reqwest::Url;
 use reqwest::blocking::Client;
-use std::ffi::OsStr;
-use std::fs::{self, File};
+use reqwest::header::ACCEPT;
+use semver::Version;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use tracing::{error, trace, warn};
+use std::time::Duration;
+use tempfile::NamedTempFile;
 
-/// Struct to hold all necessary data to download and unpack a java package.
+/// A vendor's verified package metadata.
+#[derive(Debug)]
 pub(crate) struct Package {
-    /// Expected SHA-256 digest of the package archive.
-    checksum: String,
+    /// Canonical lowercase SHA-256 digest of the archive.
+    pub(crate) checksum: String,
 
-    /// Archive extension used for the cached download.
-    ext: String,
+    /// HTTPS location of the archive.
+    pub(crate) url: Url,
 
-    /// Filesystem location or executable path used by this operation.
-    path: PathBuf,
-
-    /// Vendor download URL for the selected package.
-    url: String,
+    /// Version used to compare against the installed package.
+    pub(crate) version: Version,
 }
 
 impl Package {
-    /// Creates a new `Package`.
-    pub(crate) fn new(path: impl Into<PathBuf>, ext: impl Into<String>, url: impl Into<String>, checksum: impl Into<String>) -> Self {
-        Self {
-            checksum: checksum.into(),
-            ext: ext.into(),
-            path: path.into(),
-            url: url.into(),
-        }
+    /// Validates and normalizes vendor metadata before any filesystem use.
+    pub(crate) fn new(checksum: &str, url: &str, version: Version) -> Result<Self> {
+        ensure!(is_sha256(checksum), "invalid package SHA-256 checksum");
+        let url = Url::parse(url).context("invalid package URL")?;
+        ensure!(
+            url.scheme() == "https" && url.username().is_empty() && url.password().is_none(),
+            "package URL must use HTTPS without credentials"
+        );
+
+        Ok(Self {
+            checksum: checksum.to_ascii_lowercase(),
+            url,
+            version,
+        })
     }
 
-    /// Provide (download annd unpack) the package.
-    pub(crate) fn provide(&self) -> AnyResult<()> {
-        let pkg = self.download()?;
-
-        self.unpack(&pkg)
-    }
-
-    // Download the package.
-    #[tracing::instrument(level = "trace", skip(self))]
-    fn download(&self) -> AnyResult<PathBuf> {
-        let metadata_dir = self.path.join(METADATA_DIR);
-        let mut dest = metadata_dir.join(&self.checksum);
-        dest.set_extension(&self.ext);
-
-        // check if already downloaded
-        if dest.exists() && checksum::checksum(&dest)? == self.checksum {
-            return Ok(dest.clone());
+    /// Returns a verified cached archive or downloads a replacement into a temporary file.
+    pub(crate) fn download(&self, client: &Client, workspace: &Path) -> Result<PathBuf> {
+        let cached = workspace.join("package");
+        match fs::symlink_metadata(&cached) {
+            Ok(metadata) => {
+                ensure!(metadata.is_file() && !is_link(&metadata), "package cache is not a regular file");
+                if checksum::checksum(&cached)? == self.checksum {
+                    return Ok(cached);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
-        // make request
-        let client = Client::new();
         let mut response = client
-            .get(&self.url) //
-            .header(reqwest::header::ACCEPT, "application/octet-stream") //
-            .send()?;
+            .get(self.url.clone())
+            .header(ACCEPT, "application/octet-stream")
+            .send()?
+            .error_for_status()?;
+        ensure!(response.status().is_success(), "unexpected archive response status {}", response.status());
+        let mut temporary = NamedTempFile::with_prefix_in(DOWNLOAD_TEMP_PREFIX, workspace)?;
+        let mut writer = ChecksumWrite::new(temporary.as_file_mut());
+        response.copy_to(&mut writer).context("could not finish downloading archive")?;
+        ensure!(writer.checksum()? == self.checksum, "archive SHA-256 checksum does not match vendor metadata");
+        temporary.as_file().sync_all()?;
+        temporary.persist(&cached).context("could not publish verified archive in the cache")?;
 
-        // download file
-        fs::create_dir_all(&metadata_dir)?;
-        trace!(pkg = %dest.display());
-        let dest_file = File::create(&dest)?;
-        let mut checksum_write = ChecksumWrite::new(dest_file);
-        let bytes_written = response.copy_to(&mut checksum_write)?;
-        trace!(bytes_written);
-        let checksum_calculated = checksum_write.checksum()?;
-        trace!(checksum_calculated);
+        Ok(cached)
+    }
+}
 
-        // calculate/verify checksum
-        if self.checksum.to_lowercase() != checksum_calculated {
-            return Err(AnyError::msg("hashes differ"));
-        }
+/// Builds the shared client for vendor metadata and Java archive downloads.
+pub(crate) fn client() -> Result<Client> {
+    Ok(Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .https_only(true)
+        .timeout(Duration::from_secs(120))
+        .build()?)
+}
 
-        Ok(dest.clone())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread::{self, JoinHandle};
+    use tempfile::tempdir;
+
+    /// Serves one controlled HTTP response without contacting a vendor.
+    fn serve(response: &'static [u8]) -> (Url, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/package", listener.local_addr().unwrap())).unwrap();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream.write_all(response).unwrap();
+        });
+
+        (url, worker)
     }
 
-    // Unpacks the package and replaces the old installation with the new installation.
-    #[cfg(not(windows))]
-    #[tracing::instrument(level = "trace", skip(self))]
-    fn unpack(&self, pkg: &Path) -> AnyResult<()> {
-        use flate2::read::GzDecoder;
-        use tar::Archive;
-
-        let tmp = self.path.join(METADATA_DIR).join(&self.checksum);
-
-        // remove left-overs from last run, if there are any
-        if tmp.exists() {
-            fs::remove_dir_all(&tmp)?;
-        }
-
-        // check, if current installation is in use
-        let lib = self.path.join("lib");
-        if lib.exists() {
-            let mut lib_renamed = self.path.join("lib");
-            lib_renamed.set_extension(&self.checksum);
-
-            if let Err(err) = fs::rename(&lib, &lib_renamed) {
-                error!(?err, "installation is still in use");
-                println!("installation is still in use");
-
-                return Err(AnyError::new(err));
-            }
-
-            // revert rename
-            let _ = fs::rename(lib_renamed, lib);
-        }
-
-        // unpack new installation to tmp directory
-        let pkg_file = File::open(pkg)?;
-        let mut archive = Archive::new(GzDecoder::new(pkg_file));
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-
-            // skip entry with dangerous name
-            let Ok(name) = entry.path() else {
-                let path_bytes = &entry.path_bytes();
-                let name = String::from_utf8_lossy(path_bytes);
-                warn!(name = %name, "skipping dangerous name");
-                continue;
+    /// Keeps the previous cache on failed requests and publishes only the verified complete response.
+    #[test]
+    fn download_preserves_cache_until_verified() {
+        let workspace = tempdir().unwrap();
+        let cache = workspace.path().join("package");
+        fs::write(&cache, b"old cache").unwrap();
+        let client = Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let failure_responses: [(&[u8], &str); 3] = [
+            (b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 3\r\n\r\nabc", "503"),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", "could not finish downloading"),
+            (b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ndef", "checksum"),
+        ];
+        for (response, reason) in failure_responses {
+            let (url, worker) = serve(response);
+            let package = Package {
+                checksum: expected.to_owned(),
+                url,
+                version: Version::new(21, 0, 0),
             };
-
-            // skip elements without at least two components
-            let mut components = name.components();
-            if name.components().count() <= 1 {
-                if !entry.header().entry_type().is_dir() {
-                    warn!(name = %name.display(), "skipping unusual name");
-                }
-                continue;
-            }
-
-            // remove the first component
-            components.next();
-            let name = components.as_path();
-
-            let name = tmp.join(name);
-            trace!("unpacking {name:?}");
-
-            if name.is_dir() {
-                fs::create_dir_all(name)?;
-            } else {
-                if let Some(p) = name.parent() {
-                    if !p.exists() {
-                        fs::create_dir_all(p)?;
-                    }
-                }
-                entry.unpack(name)?;
-            }
+            let error = package.download(&client, workspace.path()).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            worker.join().unwrap();
+            assert_eq!(fs::read(&cache).unwrap(), b"old cache");
+            assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 1);
         }
 
-        let java_exe = tmp.join("bin").join("java");
-        if !java_exe.exists() {
-            return Err(anyhow!("failed to verify installation"));
-        }
-
-        // TODO further verify installation in tmp by calling java -version ?
-
-        // delete current installation
-        let metadata_dir = OsStr::new(METADATA_DIR);
-        for entry in fs::read_dir(&self.path)? {
-            let entry = entry?;
-
-            let path = entry.path();
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-
-            // skip metadata directory
-            if name == metadata_dir {
-                continue;
-            }
-
-            // remove
-            if path.is_dir() {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
-        }
-
-        // move new installation
-        for entry in fs::read_dir(&tmp)? {
-            let entry = entry?;
-
-            let from = entry.path();
-            let Some(name) = from.file_name() else {
-                continue;
-            };
-
-            let to = self.path.join(name);
-
-            fs::rename(from, to)?;
-        }
-
-        // cleanup tmp directory
-        if let Err(err) = fs::remove_dir_all(tmp) {
-            warn!(?err, "failed to delete tmp directory");
-        }
-
-        Ok(())
-    }
-
-    // Unpacks the package and replaces the old installation with the new installation.
-    #[cfg(windows)]
-    #[expect(clippy::permissions_set_readonly_false)]
-    #[tracing::instrument(level = "trace", skip(self))]
-    fn unpack(&self, pkg: &Path) -> AnyResult<()> {
-        let tmp = self.path.join(METADATA_DIR).join(&self.checksum);
-
-        // remove leftovers from last run, if there are any
-        if tmp.exists() {
-            fs::remove_dir_all(&tmp)?;
-        }
-
-        // check, if current installation is in use
-        let lib = self.path.join("lib");
-        if lib.exists() {
-            let mut lib_renamed = self.path.join("lib");
-            lib_renamed.set_extension(&self.checksum);
-
-            if let Err(err) = fs::rename(&lib, &lib_renamed) {
-                error!(?err, "installation is still in use");
-                println!("installation is still in use");
-
-                return Err(AnyError::new(err));
-            }
-
-            // revert rename
-            let _ = fs::rename(lib_renamed, lib);
-        }
-
-        // unpack new installation to tmp directory
-        let pkg_file = File::open(pkg)?;
-        let mut zip = zip::ZipArchive::new(pkg_file)?;
-        for i in 0..zip.len() {
-            let mut file = zip.by_index(i)?;
-            let Some(name) = file.enclosed_name() else {
-                // ZIP names can fail to decode; retain that error in the warning while skipping the entry.
-                warn!(name = ?file.name(), "skipping dangerous name");
-                continue;
-            };
-
-            // skip elements without at least two components
-            let mut components = name.components();
-            if name.components().count() <= 1 {
-                if !file.is_dir() {
-                    warn!(name = %name.display(), "skipping unusual name");
-                }
-                continue;
-            }
-
-            // remove the first component
-            components.next();
-            let name = components.as_path();
-
-            let name = tmp.join(name);
-            trace!("unpacking {name:?}");
-
-            if file.is_dir() {
-                fs::create_dir_all(name)?;
-            } else {
-                #[expect(clippy::collapsible_if)]
-                if let Some(p) = name.parent() {
-                    if !p.exists() {
-                        fs::create_dir_all(p)?;
-                    }
-                }
-                let mut outfile = fs::File::create(name)?;
-                std::io::copy(&mut file, &mut outfile)?;
-            }
-        }
-
-        let java_exe = tmp.join("bin").join("java.exe");
-        if !java_exe.exists() {
-            return Err(anyhow!("failed to verify installation"));
-        }
-
-        // TODO further verify installation in tmp by calling java -version ?
-
-        // delete current installation
-        let metadata_dir = OsStr::new(METADATA_DIR);
-        for entry in fs::read_dir(&self.path)? {
-            let entry = entry?;
-
-            let path = entry.path();
-            let Some(name) = path.file_name() else {
-                continue;
-            };
-
-            // skip metadata directory
-            if name == metadata_dir {
-                continue;
-            }
-
-            // Windows won't delete directories/files marked read-only
-            let metadata = entry.metadata()?;
-            let mut perms = metadata.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                fs::set_permissions(&path, perms)?;
-            }
-
-            // remove
-            if path.is_dir() {
-                fs::remove_dir_all(path)?;
-            } else {
-                fs::remove_file(path)?;
-            }
-        }
-
-        // move new installation
-        for entry in fs::read_dir(&tmp)? {
-            let entry = entry?;
-
-            let from = entry.path();
-            let Some(name) = from.file_name() else {
-                continue;
-            };
-
-            let to = self.path.join(name);
-
-            fs::rename(from, to)?;
-        }
-
-        // cleanup tmp directory
-        if let Err(err) = fs::remove_dir_all(tmp) {
-            warn!(?err, "failed to delete tmp directory");
-        }
-
-        Ok(())
+        let (url, worker) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc");
+        let package = Package {
+            checksum: expected.to_owned(),
+            url,
+            version: Version::new(21, 0, 0),
+        };
+        assert_eq!(package.download(&client, workspace.path()).unwrap(), cache);
+        worker.join().unwrap();
+        assert_eq!(fs::read(&cache).unwrap(), b"abc");
+        assert_eq!(package.download(&client, workspace.path()).unwrap(), cache);
     }
 }

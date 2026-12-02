@@ -5,32 +5,22 @@ on:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
 
+permissions:
+  contents: read
+
 env:
-  # Will be overwritten by Act (https://nektosact.com/).
+  # May be overridden by Act.
   ACT: 'false'
-  # Will be computed later.
-  ARCHIVE_PATH: ''
-  # Will be overwritten when run locally.
   ARTIFACT_DIR: '.'
-  # Name of the artifact to produce.
   ARTIFACT_NAME: java-updater
+  # Keep in sync with Cargo.toml and the minimum-version CI job.
+  RUSTUP_TOOLCHAIN: '1.97.1'
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        # skip step when run locally with act
-        if: ${{ env.ACT == 'false' }}
-        run: gh release create ${{ github.ref_name }}
-  assets:
-    needs: release
+  build:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - apt: 'gcc-aarch64-linux-gnu'
@@ -66,63 +56,82 @@ jobs:
             ext: .exe
             os: windows-latest
             target: x86_64-pc-windows-msvc
+    env:
+      ARCHIVE_EXTENSION: ${{ matrix.archive }}
+      BUILD_NAME: ${{ matrix.build }}
+      CROSS_COMPILER: ${{ matrix.apt }}
+      EXECUTABLE_EXTENSION: ${{ matrix.ext }}
+      RUST_LINKER: ${{ matrix.linker }}
+      RUST_TARGET: ${{ matrix.target }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
-      - name: Setup Rust Toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          targets: ${{ matrix.target }}
-          toolchain: '1.97.1'
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --target "$RUST_TARGET"
       - name: Install cross compiler
-        if: matrix.apt != ''
+        if: env.CROSS_COMPILER != ''
         run: |
           sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt }}
+          sudo apt-get install -y -- "$CROSS_COMPILER"
       - name: Configure linker
-        if: matrix.linker != ''
+        if: env.RUST_LINKER != ''
         run: |
           mkdir -p ~/.cargo
-          cat >> ~/.cargo/config.toml <<EOF
-          [target.${{ matrix.target }}]
-          linker = "${{ matrix.linker }}"
-          EOF
+          printf '[target.%s]\nlinker = "%s"\n' "$RUST_TARGET" "$RUST_LINKER" >> ~/.cargo/config.toml
+      - name: Test on the native runner
+        if: matrix.build == 'linux-64-bit' || matrix.build == 'windows-64-bit'
+        run: cargo test --locked --all-features --all-targets
       - name: Install cargo-auditable
-        uses: taiki-e/cache-cargo-install-action@v3
+        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3
         with:
-          tool: cargo-auditable
-      - name: Build
-        # env:
-        #   RUSTFLAGS: -Zon-broken-pipe=kill
-        run: cargo auditable build --locked --release --target ${{ matrix.target }}
-      # 7z is available on all runners.
-      # https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners#preinstalled-software
-      - name: Create tar.gz archive
-        id: archive-tar-gz
-        if: matrix.archive == '.tar.gz'
+          tool: cargo-auditable@0.7.8
+      - name: Build executable
+        shell: bash
+        run: cargo auditable build --locked --release --target "$RUST_TARGET"
+      - name: Create release archive
+        id: archive
         shell: bash
         run: |
-          DIRECTORY="${{ env.ARTIFACT_DIR }}/${{ env.ARTIFACT_NAME }}-${{ github.ref_name }}-${{ matrix.build }}"
-          mkdir -p "${DIRECTORY}"
-          cp license* "target/${{ matrix.target }}/release/${{ env.ARTIFACT_NAME }}${{ matrix.ext }}" "${DIRECTORY}"
-          tar -zcvf "${DIRECTORY}${{ matrix.archive }}" "${DIRECTORY}"
-          echo "ARCHIVE_PATH=${DIRECTORY}${{ matrix.archive }}" >> ${GITHUB_ENV}
-      - name: Create zip archive
-        id: archive-zip
-        if: matrix.archive == '.zip'
-        shell: bash
-        run: |
-          DIRECTORY="${{ env.ARTIFACT_DIR }}/${{ env.ARTIFACT_NAME }}-${{ github.ref_name }}-${{ matrix.build }}"
-          mkdir -p "${DIRECTORY}"
-          cp license* "target/${{ matrix.target }}/release/${{ env.ARTIFACT_NAME }}${{ matrix.ext }}" "${DIRECTORY}"
-          7z a "${DIRECTORY}${{ matrix.archive }}" "${DIRECTORY}"
-          echo "ARCHIVE_PATH=${DIRECTORY}${{ matrix.archive }}" >> ${GITHUB_ENV}
-      - name: Upload release artifacts
+          directory="$ARTIFACT_DIR/$ARTIFACT_NAME-$GITHUB_REF_NAME-$BUILD_NAME"
+          archive="$directory$ARCHIVE_EXTENSION"
+          mkdir -p -- "$directory"
+          cp -- license* "target/$RUST_TARGET/release/$ARTIFACT_NAME$EXECUTABLE_EXTENSION" "$directory"
+          if [[ "$ARCHIVE_EXTENSION" == ".tar.gz" ]]; then
+            tar -zcf "$archive" -C "$ARTIFACT_DIR" -- "${directory##*/}"
+          else
+            (cd "$ARTIFACT_DIR" && 7z a -- "${archive##*/}" "${directory##*/}")
+          fi
+          printf 'path=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+      - name: Store release archive
+        if: env.ACT == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-${{ matrix.build }}
+          path: ${{ steps.archive.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Collect release archives
+        if: env.ACT == 'false'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-*
+          path: artifacts
+          merge-multiple: true
+      - name: Publish complete release
+        if: env.ACT == 'false'
+        working-directory: artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-        # skip step when run locally with act
-        if: ${{ env.ACT == 'false' && env.ARCHIVE_PATH != '' }}
-        run: gh release upload ${{ github.ref_name }} ${{ env.ARCHIVE_PATH }}
-
-permissions:
-  contents: write
+        run: |
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag -- "$GITHUB_REF_NAME" *.tar.gz *.zip SHA256SUMS

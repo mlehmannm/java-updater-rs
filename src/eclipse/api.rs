@@ -1,11 +1,12 @@
 use super::API_URL;
+use crate::package::Package;
 use anyhow::Result as AnyResult;
-use anyhow::anyhow;
+use anyhow::{anyhow, ensure};
 use reqwest::Url;
 use reqwest::blocking::Client;
+use reqwest::header::ACCEPT;
 use semver::Version;
-use serde::Deserialize;
-use serde_json::{Deserializer as JsonDeserializer, Value as JsonValue};
+use serde_json::Value as JsonValue;
 use std::env;
 use tracing::trace;
 
@@ -26,19 +27,17 @@ pub(super) struct MetadataRequest {
 
 impl MetadataRequest {
     // Query the API for all relevant data.
-    pub(super) fn query(&self) -> AnyResult<MetadataResponse> {
+    pub(super) fn query(&self, client: &Client) -> AnyResult<Package> {
         let url = self.query_url()?;
         trace!(?url);
-        let client = Client::new();
-        let response = client
-            .get(url) //
-            .header(reqwest::header::ACCEPT, "application/json") //
-            .send()?;
-        let bytes = response.bytes()?;
-        let mut de = JsonDeserializer::from_slice(&bytes);
-        let response: JsonValue = Deserialize::deserialize(&mut de)?;
-        trace!("response = {response:#?}");
+        let response = client.get(url).header(ACCEPT, "application/json").send()?.error_for_status()?;
+        let response: JsonValue = serde_json::from_slice(&response.bytes()?)?;
 
+        self.parse_packages(&response)
+    }
+
+    /// Selects and validates the package from an Adoptium catalog response.
+    fn parse_packages(&self, response: &JsonValue) -> AnyResult<Package> {
         // check structure of response
 
         let Some(response) = response.as_array() else {
@@ -81,16 +80,16 @@ impl MetadataRequest {
         };
         let version = Version::new(major, minor, security);
 
-        Ok(MetadataResponse {
-            checksum: checksum.to_string(),
-            url: url.to_string(),
-            version,
-        })
+        Package::new(checksum, url, version)
     }
 
     // Build the query URL to search for packages.
     fn query_url(&self) -> AnyResult<Url> {
         let mut version = self.version();
+        ensure!(
+            version.bytes().all(|byte| byte.is_ascii_digit()),
+            "Adoptium requires a numeric Java major version"
+        );
         version.push('/');
         let url = Url::parse(API_URL)?;
         let url = url.join(&version)?;
@@ -147,23 +146,36 @@ impl MetadataRequest {
     }
 }
 
-/// The response to the [`MetadataRequest`].
-pub(super) struct MetadataResponse {
-    /// Expected SHA-256 digest of the package archive.
-    pub(super) checksum: String,
-
-    /// Vendor download URL for the selected package.
-    pub(super) url: String,
-
-    /// Java version requested or returned by the vendor.
-    pub(super) version: Version,
-}
-
 #[cfg(test)]
 mod tests {
 
     use super::MetadataRequest;
+    use crate::package;
+    use semver::Version;
+    use serde_json::json;
     use test_log::test;
+
+    /// Selects the configured architecture and requires valid integrity metadata.
+    #[test]
+    fn parse_packages_for_requested_architecture() {
+        let request = MetadataRequest {
+            arch: "x64".to_owned(),
+            os: String::new(),
+            package_type: String::new(),
+            version: "21".to_owned(),
+        };
+        let mut catalog = json!([
+            { "binary": { "architecture": "aarch64" } },
+            { "binary": { "architecture": "x64", "package": { "link": "https://github.com/adoptium/example", "checksum": "AB".repeat(32) } }, "version": { "major": 21, "minor": 0, "security": 5 } }
+        ]);
+        let package = request.parse_packages(&catalog).unwrap();
+        assert_eq!(package.version, Version::new(21, 0, 5));
+        assert_eq!(package.checksum, "ab".repeat(32));
+        assert_eq!(package.url.as_str(), "https://github.com/adoptium/example");
+
+        catalog[1]["binary"]["package"]["checksum"] = json!("invalid");
+        assert!(request.parse_packages(&catalog).unwrap_err().to_string().contains("invalid package SHA-256"));
+    }
 
     /// Checks normalize i686 architecture.
     #[test]
@@ -191,6 +203,7 @@ mod tests {
 
     /// Checks query x32 architecture.
     #[test]
+    #[ignore = "requires the live Adoptium API"]
     fn test_query_x32_architecture() {
         let request = MetadataRequest {
             arch: "x32".to_string(),
@@ -198,13 +211,12 @@ mod tests {
             package_type: "jdk".to_string(),
             version: "17".to_string(),
         };
-        let _result = request.query().expect("Failed to query");
-
-        // TODO check response
+        assert_eq!(request.query(&package::client().unwrap()).unwrap().version.major, 17);
     }
 
     /// Checks query x64 architecture.
     #[test]
+    #[ignore = "requires the live Adoptium API"]
     fn test_query_x64_architecture() {
         let request = MetadataRequest {
             arch: "x64".to_string(),
@@ -212,13 +224,12 @@ mod tests {
             package_type: "jdk".to_string(),
             version: "25".to_string(),
         };
-        let _result = request.query().expect("Failed to query");
-
-        // TODO check response
+        assert_eq!(request.query(&package::client().unwrap()).unwrap().version.major, 25);
     }
 
     /// Checks query aarch64 architecture.
     #[test]
+    #[ignore = "requires the live Adoptium API"]
     fn test_query_aarch64_architecture() {
         let request = MetadataRequest {
             arch: "aarch64".to_string(),
@@ -226,8 +237,6 @@ mod tests {
             package_type: "jdk".to_string(),
             version: "17".to_string(),
         };
-        let _result = request.query().expect("Failed to query");
-
-        // TODO check response
+        assert_eq!(request.query(&package::client().unwrap()).unwrap().version.major, 17);
     }
 }

@@ -8,6 +8,11 @@ use std::fs::File;
 use std::io::{self, Result as IoResult, Write};
 use std::path::Path;
 
+/// Checks that a package checksum has the expected SHA-256 representation.
+pub(crate) fn is_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 // Calculates the checksum (SHA256) for the given file.
 pub(crate) fn checksum(path: &Path) -> IoResult<String> {
     let mut dest_file = File::open(path)?;

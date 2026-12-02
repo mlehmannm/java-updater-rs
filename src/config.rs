@@ -73,7 +73,7 @@ impl Config {
 }
 
 /// The configuration for an installation.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InstallationConfig {
     /// The architecture of the installation.
@@ -170,17 +170,18 @@ where
 }
 
 impl InstallationConfig {
-    /// Returns [`Installation::directory`] where all known variables are expanded.
-    pub(crate) fn expand_directory(config: &Rc<Self>) -> String {
-        // setup variable resolver(s) and expander
+    /// Expands the installation directory and preserves unknown variables literally.
+    pub(crate) fn expand_directory(&self) -> Result<String, VarError> {
         let env_var_resolver = PrefixedVarResolver::new("env.", Rc::new(OsEnvVarResolver));
-        let var_resolvers: Vec<Rc<dyn VarResolver>> = vec![config.clone(), Rc::new(env_var_resolver), Rc::new(RustEnvVarResolver), Rc::new(AsIsVarResolver)];
+        let var_resolvers: Vec<Rc<dyn VarResolver>> = vec![
+            Rc::new(self.clone()),
+            Rc::new(env_var_resolver),
+            Rc::new(RustEnvVarResolver),
+            Rc::new(AsIsVarResolver),
+        ];
         let var_expander = VarExpander::new(var_resolvers);
 
-        // expand all known variables and leave unknown variables as-is
-        let directory = &config.directory;
-
-        var_expander.expand(directory).unwrap_or(Cow::Borrowed(directory)).to_string()
+        var_expander.expand(&self.directory).map(Cow::into_owned)
     }
 }
 
@@ -458,7 +459,7 @@ on-update:
             ..Default::default()
         };
         let config = Rc::new(config);
-        let actual = InstallationConfig::expand_directory(&config);
+        let actual = config.expand_directory().unwrap();
         let expected = format!("{architecture}/jdk/eclipse/17/{os}/${{JU_UNSUPPORTED}}");
         assert_eq!(expected, actual);
     }
@@ -629,7 +630,7 @@ on-update:
             .into_iter()
             .map(|config| {
                 let config = Rc::new(config);
-                let expanded_directory = InstallationConfig::expand_directory(&config);
+                let expanded_directory = config.expand_directory().unwrap();
                 FixtureInstallation {
                     architecture: config.architecture.clone(),
                     directory: config.directory.clone(),
