@@ -85,7 +85,7 @@ jobs:
         if: matrix.build == 'linux-64-bit' || matrix.build == 'windows-64-bit'
         run: cargo test --locked --all-features --all-targets
       - name: Install cargo-auditable
-        uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # v3
+        uses: taiki-e/cache-cargo-install-action@ff732f58f8cb7e73ed886cac63425e7da167a519 # v3
         with:
           tool: cargo-auditable@0.7.8
       - name: Build executable
