@@ -60,7 +60,7 @@ flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-tauri-winrt-notification = { version = "0.8", optional = true }
+tauri-winrt-notification = { version = "0.9", optional = true }
 windows-registry = { version = "0.101", optional = true }
 zip = "9"
 
